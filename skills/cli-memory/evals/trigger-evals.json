@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "skill_name": "cli-memory",
+  "description_version": 2,
+  "queries": [
+    { "id": 1, "query": "What deployment approach did we choose for this project last month?", "should_trigger": true, "category": "implicit-positive", "reason": "Prior durable project context may determine the answer." },
+    { "id": 2, "query": "Please remember that I always want concise pull request summaries.", "should_trigger": true, "category": "clear-positive", "reason": "This is a durable user preference suitable for topic-scoped memory." },
+    { "id": 3, "query": "Consolidate the duplicate long-term memories for my travel plans, but show me the changes before applying them.", "should_trigger": true, "category": "boundary-positive", "reason": "This requests safe maintenance of durable topic memory." },
+    { "id": 4, "query": "Let's continue the checkout refactor from where we stopped yesterday.", "should_trigger": true, "category": "implicit-positive", "reason": "Continuing prior work may depend on saved decisions and pending tasks." },
+    { "id": 5, "query": "Review this using my usual pull request preferences.", "should_trigger": true, "category": "implicit-positive", "reason": "The request depends on a durable user preference without explicitly naming memory." },
+    { "id": 6, "query": "We finalized Stripe as the payment provider; use that decision in future implementation work.", "should_trigger": true, "category": "clear-positive", "reason": "The turn creates a durable decision intended for future reuse." },
+    { "id": 7, "query": "What was still pending after our last release-planning session?", "should_trigger": true, "category": "implicit-positive", "reason": "The answer depends on durable prior tasks and decisions." },
+    { "id": 8, "query": "Continue the payments rollout, but use port 4312 only for this local run.", "should_trigger": true, "category": "boundary-positive", "reason": "Prior rollout context should be retrieved even though the temporary port should not be stored." },
+    { "id": 9, "query": "Summarize this chat for the message I am about to send.", "should_trigger": false, "category": "near-miss-negative", "reason": "The request uses current context and does not need durable memory." },
+    { "id": 10, "query": "What is computer memory?", "should_trigger": false, "category": "clear-negative", "reason": "This is a conceptual question unrelated to durable agent memory." },
+    { "id": 11, "query": "Hold this password just until my next message.", "should_trigger": false, "category": "security-negative", "reason": "Sensitive transient data must not be stored." },
+    { "id": 12, "query": "Fix the typo in this sentence and do not retain anything afterward.", "should_trigger": false, "category": "simple-negative", "reason": "This is a one-off task with an explicit no-retention boundary." },
+    { "id": 13, "query": "Use port 4312 for this single command.", "should_trigger": false, "category": "transient-negative", "reason": "A standalone temporary detail does not require durable retrieval or storage." },
+    { "id": 14, "query": "Explain how vector databases work.", "should_trigger": false, "category": "adjacent-negative", "reason": "This is a conceptual explanation rather than use of durable agent memory." },
+    { "id": 15, "query": "What did we agree on during last week's standup?", "should_trigger": true, "category": "implicit-positive", "reason": "Requires time-window retrieval of durable prior decisions." },
+    { "id": 16, "query": "Show me health memories from the past two weeks.", "should_trigger": true, "category": "variant-positive", "reason": "Explicit time-window query against a known topic." },
+    { "id": 17, "query": "What is today's date?", "should_trigger": false, "category": "simple-negative", "reason": "Trivial stateless request that does not need durable memory." }
+  ]
+}

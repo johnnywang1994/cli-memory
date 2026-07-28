@@ -1,0 +1,877 @@
+#!/usr/bin/env node
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import dotenv from 'dotenv';
+import { Command, CommanderError } from 'commander';
+
+// Priority: existing shell vars > cwd .env > ~/.config/cli-memory/.env > package .env
+const envCandidates = [
+  path.resolve(process.cwd(), '.env'),
+  path.join(os.homedir(), '.config', 'cli-memory', '.env'),
+  path.resolve(__dirname, '../.env'),
+];
+for (const candidate of envCandidates) {
+  if (fs.existsSync(candidate)) {
+    dotenv.config({ path: candidate, override: false, quiet: true });
+  }
+}
+import {
+  captureConversationMemories,
+  consolidateMemories,
+  deleteMemory,
+  deleteTopic,
+  exportTopic,
+  extractConversationMemories,
+  getMemory,
+  importTopic,
+  listMemories,
+  listTopics,
+  LONG_TERM_IMPORTANCE_THRESHOLD,
+  MEMORY_ROOT,
+  MEMORY_TYPE_VALUES,
+  mergeMemory,
+  pruneMemories,
+  reflectTopic,
+  requireTopicKey,
+  retrieveContext,
+  searchMemories,
+  storeMemory,
+  updateMemory,
+} from './lib/memory';
+import { startServer } from './lib/memory-server';
+import { installSkill } from './lib/skill-installer';
+
+type MemoryCommandOptions = {
+  topic?: string;
+  summary?: string;
+  memoryType?: string;
+  importance?: number;
+  tags?: string;
+  people?: string;
+  status?: string;
+  confidence?: number;
+  sourceConversation?: string;
+  source?: string;
+  input?: string;
+  file?: string;
+  output?: string;
+  mode?: 'merge' | 'replace';
+  searchMode?: 'vector' | 'fts' | 'hybrid';
+  regenerateIds?: boolean;
+  allowLowImportance?: boolean;
+  skipSimilar?: number;
+  minImportance?: number;
+  anchorLimit?: number;
+  followupLimit?: number;
+  maxImportance?: number;
+  maxAgeDays?: number;
+  maxAccessCount?: number;
+  excludeMemoryTypes?: string;
+  apply?: boolean;
+  accessCount?: number;
+  decay?: number;
+  version?: number;
+  limit?: number;
+  offset?: number;
+  touch?: boolean;
+  stdin?: boolean;
+  memoryTypes?: string;
+  createdAfter?: string;
+  createdBefore?: string;
+  updatedAfter?: string;
+  updatedBefore?: string;
+};
+
+const program = new Command();
+program.exitOverride().configureOutput({ outputError: () => {} });
+
+function withTopicOption<T extends Command>(command: T, description: string) {
+  return command.requiredOption('-t, --topic <topicKey>', description);
+}
+
+const MEMORY_TOOL_SPECS = [
+  { name: 'list-topics', description: 'List all topic partitions', input: [] },
+  { name: 'delete-topic', description: 'Delete one topic and all its memories', input: ['topicKey'] },
+  { name: 'store-memory', description: 'Store one memory', input: ['topicKey', 'content'] },
+  { name: 'list-memories', description: 'List memories under a topic', input: ['topicKey'] },
+  { name: 'search-memories', description: 'Search memories under a topic', input: ['topicKey', 'query'] },
+  { name: 'retrieve-context', description: 'Run anchor plus follow-up retrieval for complex queries', input: ['topicKey', 'query'] },
+  { name: 'get-memory', description: 'Get one memory by id', input: ['topicKey', 'id'] },
+  { name: 'update-memory', description: 'Update one memory', input: ['topicKey', 'id'] },
+  { name: 'delete-memory', description: 'Delete one memory by id', input: ['topicKey', 'id'] },
+  { name: 'merge-memory', description: 'Merge source memory into target memory', input: ['topicKey', 'targetId', 'sourceId'] },
+  { name: 'consolidate-memories', description: 'Find or apply duplicate merges', input: ['topicKey'] },
+  { name: 'reflect-topic', description: 'Generate reflection from durable memories', input: ['topicKey'] },
+  { name: 'extract-conversation', description: 'Extract memory candidates from dialogue', input: ['topicKey', 'conversation'] },
+  { name: 'capture-conversation', description: 'Extract and persist memories from dialogue', input: ['topicKey', 'conversation'] },
+  { name: 'export-topic', description: 'Export one topic as JSON', input: ['topicKey'] },
+  { name: 'import-topic', description: 'Import topic JSON backup', input: ['topicKey', 'memories'] },
+  { name: 'prune-memories', description: 'Preview or delete low-value memories', input: ['topicKey'] },
+] as const;
+
+program
+  .name('cli-memory')
+  .description('manage topic-scoped memories for daily conversations and agent workflows');
+
+program
+  .command('root')
+  .description('show memory storage root')
+  .action(() => {
+    printJson({ ok: true, memoryRoot: MEMORY_ROOT });
+  });
+
+const skillCommand = program.command('skill').description('manage the bundled agent skill');
+
+skillCommand
+  .command('install <target>')
+  .description('install the cli-memory skill for opencode, claude, codex, or copilot')
+  .option('--force', 'atomically overwrite a different SKILL.md')
+  .action(async (target: string, options: { force?: boolean }) => {
+    const result = await installSkill(target, { force: options.force });
+    printJson({ ok: true, ...result });
+  });
+
+const topicCommand = program.command('topic').description('manage named memory topics');
+
+topicCommand
+  .command('list')
+  .description('list topics with memory counts')
+  .action(async () => {
+    printJson({ ok: true, topics: await listTopics() });
+  });
+
+topicCommand
+  .command('delete <topicKey>')
+  .description('delete a topic and all memories under it')
+  .action(async (topicKey: string) => {
+    printJson({ ok: true, topicKey, deleted: await deleteTopic(topicKey) });
+  });
+
+program
+  .command('tools [toolName]')
+  .description('list machine-callable memory tools')
+  .action((toolName?: string) => {
+    const tools = toolName
+      ? MEMORY_TOOL_SPECS.filter((tool) => tool.name === toolName)
+      : MEMORY_TOOL_SPECS;
+    printJson({ ok: true, tools });
+  });
+
+withTopicOption(
+  program
+    .command('store [content]')
+  .description('store a memory under a topic')
+  .option('-s, --summary <text>', 'summary for the memory')
+  .option('-m, --memory-type <type>', `memory type: ${MEMORY_TYPE_VALUES.join(', ')}`)
+  .option('-i, --importance <number>', 'importance from 0 to 10', parseNumber)
+  .option('--tags <csv>', 'comma-separated tags')
+  .option('--people <csv>', 'comma-separated people')
+  .option('--status <status>', 'status label')
+  .option('--confidence <number>', 'confidence from 0 to 1', parseNumber)
+  .option('--source-conversation <id>', 'source conversation id')
+  .option('--source <source>', 'manual source label')
+  .option('--access-count <number>', 'starting access count', parseInteger)
+  .option('--decay <number>', 'decay from 0 to 1', parseNumber)
+  .option('--version <number>', 'initial version', parseInteger)
+  .option('--allow-low-importance', `allow storing memories below importance ${LONG_TERM_IMPORTANCE_THRESHOLD}`)
+  .option('--stdin', 'read content from stdin'),
+  'topic scope to store into'
+)
+  .action(async (content: string | undefined, options: MemoryCommandOptions) => {
+    const finalContent = await resolveContent(content, options.stdin);
+    const topicKey = requireTopicKey(options.topic);
+    const memory = await storeMemory(topicKey, {
+      content: finalContent,
+      summary: options.summary,
+      memoryType: options.memoryType,
+      importance: options.importance,
+      tags: parseCsv(options.tags),
+      people: parseCsv(options.people),
+      status: options.status,
+      confidence: options.confidence,
+      sourceConversation: options.sourceConversation,
+      source: options.source,
+      accessCount: options.accessCount,
+      decay: options.decay,
+      version: options.version,
+    }, { allowLowImportance: options.allowLowImportance });
+    printJson({ ok: true, memory });
+  });
+
+withTopicOption(
+  program
+    .command('extract [conversation]')
+    .description('extract memory candidates from a conversation without saving')
+    .option('-l, --limit <number>', 'candidate limit', parseInteger)
+    .option('--min-importance <number>', 'minimum importance', parseNumber)
+    .option('--skip-similar <number>', 'skip candidates with similarity at or above this threshold', parseNumber)
+    .option('--source-conversation <id>', 'source conversation id')
+    .option('--source <source>', 'manual source label')
+    .option('--stdin', 'read conversation from stdin'),
+  'topic scope to extract into'
+)
+  .action(async (conversation: string | undefined, options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const finalConversation = await resolveContent(conversation, options.stdin);
+    const result = await extractConversationMemories(topicKey, finalConversation, {
+      limit: options.limit,
+      minImportance: options.minImportance,
+      skipSimilar: options.skipSimilar,
+      sourceConversation: options.sourceConversation,
+      source: options.source,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('capture [conversation]')
+    .description('extract and save memories from a conversation')
+    .option('-l, --limit <number>', 'candidate limit', parseInteger)
+    .option('--min-importance <number>', 'minimum importance', parseNumber)
+    .option('--skip-similar <number>', 'skip candidates with similarity at or above this threshold', parseNumber)
+    .option('-m, --memory-type <type>', `memory type: ${MEMORY_TYPE_VALUES.join(', ')}`)
+    .option('-i, --importance <number>', 'importance from 0 to 10', parseNumber)
+    .option('--tags <csv>', 'comma-separated tags')
+    .option('--people <csv>', 'comma-separated people')
+    .option('--status <status>', 'status label')
+    .option('--confidence <number>', 'confidence from 0 to 1', parseNumber)
+    .option('--source-conversation <id>', 'source conversation id')
+    .option('--source <source>', 'manual source label')
+    .option('--allow-low-importance', `allow storing memories below importance ${LONG_TERM_IMPORTANCE_THRESHOLD}`)
+    .option('--stdin', 'read conversation from stdin'),
+  'topic scope to capture into'
+)
+  .action(async (conversation: string | undefined, options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const finalConversation = await resolveContent(conversation, options.stdin);
+    const result = await captureConversationMemories(topicKey, finalConversation, {
+      limit: options.limit,
+      minImportance: options.minImportance,
+      skipSimilar: options.skipSimilar,
+      memoryType: options.memoryType,
+      importance: options.importance,
+      tags: parseCsv(options.tags),
+      people: parseCsv(options.people),
+      status: options.status,
+      confidence: options.confidence,
+      sourceConversation: options.sourceConversation,
+      source: options.source,
+      allowLowImportance: options.allowLowImportance,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('export')
+    .description('export one topic as JSON backup')
+    .option('-o, --output <path>', 'write export JSON to file instead of stdout summary only'),
+  'topic scope to export'
+)
+  .action(async (options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const exported = await exportTopic(topicKey);
+    if (options.output) {
+      fs.writeFileSync(options.output, `${JSON.stringify(exported, null, 2)}\n`, 'utf-8');
+      printJson({ ok: true, topicKey, output: options.output, memoryCount: exported.memoryCount });
+      return;
+    }
+    printJson({ ok: true, ...exported });
+  });
+
+withTopicOption(
+  program
+    .command('import [input]')
+    .description('import topic memories from JSON string, file, or stdin')
+    .option('-f, --file <path>', 'read import JSON from file')
+    .option('--mode <mode>', 'import mode: merge or replace')
+    .option('--regenerate-ids', 'assign new ids while importing')
+    .option('--skip-similar <number>', 'skip merged imports at or above this similarity', parseNumber)
+    .option('--stdin', 'read import JSON from stdin'),
+  'target topic to import into'
+)
+  .action(async (input: string | undefined, options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const rawInput = await resolveJsonInput(input, options);
+    const payload = parseJsonObject(rawInput, 'import payload');
+    const result = await importTopic(payload, {
+      topicKey,
+      mode: options.mode,
+      regenerateIds: options.regenerateIds,
+      skipSimilar: options.skipSimilar,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('prune')
+    .description('preview or delete low-value memories')
+    .option('--max-importance <number>', 'prune memories with importance at or below this threshold', parseNumber)
+    .option('--max-age-days <number>', 'prune memories older than this many days', parseNumber)
+    .option('--max-access-count <number>', 'prune memories with access count at or below this threshold', parseNumber)
+    .option('--memory-types <csv>', 'only prune these memory types')
+    .option('--exclude-memory-types <csv>', 'never prune these memory types')
+    .option('--apply', 'delete matching memories instead of dry run'),
+  'topic scope to prune'
+)
+  .action(async (options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await pruneMemories(topicKey, {
+      maxImportance: options.maxImportance,
+      maxAgeDays: options.maxAgeDays,
+      maxAccessCount: options.maxAccessCount,
+      memoryTypes: parseCsv(options.memoryTypes),
+      excludeMemoryTypes: parseCsv(options.excludeMemoryTypes),
+      dryRun: !options.apply,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+program
+  .command('call <toolName> [input]')
+  .description('invoke memory tools with JSON payload for agent automation')
+  .option('-f, --file <path>', 'read JSON payload from file')
+  .option('--stdin', 'read JSON payload from stdin')
+  .action(async (toolName: string, input: string | undefined, options: MemoryCommandOptions) => {
+    const rawInput = await resolveJsonInput(input, options, '{}');
+    const payload = parseJsonObject(rawInput, `${toolName} payload`);
+    const result = await callMemoryTool(toolName, payload);
+    printJson({ ok: true, tool: toolName, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('list')
+  .description('list memories in a topic')
+  .option('-l, --limit <number>', 'result limit', parseInteger)
+  .option('-o, --offset <number>', 'result offset', parseInteger)
+  .option('--memory-types <csv>', 'comma-separated memory types')
+  .option('--tags <csv>', 'comma-separated tags')
+  .option('--people <csv>', 'comma-separated people')
+  .option('--status <csv>', 'comma-separated statuses')
+  .option('--min-importance <number>', 'minimum importance', parseNumber)
+  .option('--touch', 'update access stats for returned items')
+  .option('--created-after <iso>', 'only memories created at or after this ISO date')
+  .option('--created-before <iso>', 'only memories created at or before this ISO date')
+  .option('--updated-after <iso>', 'only memories updated at or after this ISO date')
+  .option('--updated-before <iso>', 'only memories updated at or before this ISO date'),
+  'topic scope to list'
+)
+  .action(async (options: MemoryCommandOptions & { minImportance?: number }) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await listMemories(topicKey, {
+      limit: options.limit,
+      offset: options.offset,
+      memoryTypes: parseCsv(options.memoryTypes),
+      tags: parseCsv(options.tags),
+      people: parseCsv(options.people),
+      status: parseCsv(options.status),
+      minImportance: options.minImportance,
+      createdAfter: options.createdAfter,
+      createdBefore: options.createdBefore,
+      updatedAfter: options.updatedAfter,
+      updatedBefore: options.updatedBefore,
+      touch: Boolean(options.touch),
+    });
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('search <query>')
+  .description('search memories in a topic')
+  .option('-l, --limit <number>', 'result limit', parseInteger)
+  .option('--search-mode <mode>', 'search mode: vector, fts, or hybrid')
+  .option('--memory-types <csv>', 'comma-separated memory types')
+  .option('--tags <csv>', 'comma-separated tags')
+  .option('--people <csv>', 'comma-separated people')
+  .option('--status <csv>', 'comma-separated statuses')
+  .option('--min-importance <number>', 'minimum importance', parseNumber)
+  .option('--no-touch', 'do not update access stats for returned items')
+  .option('--created-after <iso>', 'only memories created at or after this ISO date')
+  .option('--created-before <iso>', 'only memories created at or before this ISO date')
+  .option('--updated-after <iso>', 'only memories updated at or after this ISO date')
+  .option('--updated-before <iso>', 'only memories updated at or before this ISO date'),
+  'topic scope to search'
+)
+  .action(async (query: string, options: MemoryCommandOptions & { minImportance?: number }) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await searchMemories(topicKey, query, {
+      limit: options.limit,
+      memoryTypes: parseCsv(options.memoryTypes),
+      tags: parseCsv(options.tags),
+      people: parseCsv(options.people),
+      status: parseCsv(options.status),
+      minImportance: options.minImportance,
+      createdAfter: options.createdAfter,
+      createdBefore: options.createdBefore,
+      updatedAfter: options.updatedAfter,
+      updatedBefore: options.updatedBefore,
+      touch: options.touch !== false,
+      mode: options.searchMode,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('retrieve-context <query>')
+    .description('run anchor and follow-up retrieval for complex queries')
+    .option('--anchor-limit <number>', 'anchor result limit', parseInteger)
+    .option('--followup-limit <number>', 'follow-up result limit per memory type', parseInteger)
+    .option('--min-importance <number>', 'minimum importance', parseNumber)
+    .option('--no-touch', 'do not update access stats for anchor retrieval'),
+  'topic scope to retrieve from'
+)
+  .action(async (query: string, options: MemoryCommandOptions & { anchorLimit?: number; followupLimit?: number }) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await retrieveContext(topicKey, query, {
+      anchorLimit: options.anchorLimit,
+      followupLimit: options.followupLimit,
+      minImportance: options.minImportance,
+      touch: options.touch !== false,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('get <id>')
+  .description('get one memory by id')
+  .option('--no-touch', 'do not update access stats'),
+  'topic scope to read from'
+)
+  .action(async (id: string, options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const memory = await getMemory(topicKey, id, options.touch !== false);
+    printJson({ ok: true, memory });
+  });
+
+withTopicOption(
+  program
+    .command('update <id> [content]')
+  .description('update one memory by id')
+  .option('-s, --summary <text>', 'new summary')
+  .option('-m, --memory-type <type>', `memory type: ${MEMORY_TYPE_VALUES.join(', ')}`)
+  .option('-i, --importance <number>', 'importance from 0 to 10', parseNumber)
+  .option('--tags <csv>', 'comma-separated tags')
+  .option('--people <csv>', 'comma-separated people')
+  .option('--status <status>', 'status label')
+  .option('--confidence <number>', 'confidence from 0 to 1', parseNumber)
+  .option('--source-conversation <id>', 'source conversation id')
+  .option('--source <source>', 'manual source label')
+  .option('--access-count <number>', 'access count override', parseInteger)
+  .option('--decay <number>', 'decay from 0 to 1', parseNumber)
+  .option('--version <number>', 'version override', parseInteger)
+  .option('--stdin', 'read content from stdin'),
+  'topic scope to update in'
+)
+  .action(async (id: string, content: string | undefined, options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const nextContent = options.stdin ? await resolveContent(content, true) : content;
+    const memory = await updateMemory(topicKey, id, {
+      content: nextContent,
+      summary: options.summary,
+      memoryType: options.memoryType,
+      importance: options.importance,
+      tags: parseCsv(options.tags),
+      people: parseCsv(options.people),
+      status: options.status,
+      confidence: options.confidence,
+      sourceConversation: options.sourceConversation,
+      source: options.source,
+      accessCount: options.accessCount,
+      decay: options.decay,
+      version: options.version,
+    });
+    printJson({ ok: true, memory });
+  });
+
+withTopicOption(
+  program
+    .command('merge <targetId> <sourceId>')
+  .description('merge one memory into another')
+  .option('-s, --summary <text>', 'merged summary override')
+  .option('-m, --memory-type <type>', `memory type: ${MEMORY_TYPE_VALUES.join(', ')}`)
+  .option('-i, --importance <number>', 'importance from 0 to 10', parseNumber)
+  .option('--tags <csv>', 'comma-separated tags')
+  .option('--people <csv>', 'comma-separated people')
+  .option('--status <status>', 'status label')
+  .option('--confidence <number>', 'confidence from 0 to 1', parseNumber)
+  .option('--source-conversation <id>', 'source conversation id')
+  .option('--source <source>', 'manual source label')
+  .option('--decay <number>', 'decay from 0 to 1', parseNumber),
+  'topic scope to merge in'
+)
+  .action(async (targetId: string, sourceId: string, options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const merged = await mergeMemory(topicKey, targetId, sourceId, {
+      summary: options.summary,
+      memoryType: options.memoryType,
+      importance: options.importance,
+      tags: parseCsv(options.tags),
+      people: parseCsv(options.people),
+      status: options.status,
+      confidence: options.confidence,
+      sourceConversation: options.sourceConversation,
+      source: options.source,
+      decay: options.decay,
+    });
+    printJson({ ok: true, merged });
+  });
+
+withTopicOption(
+  program
+    .command('consolidate')
+    .description('find likely duplicate or overlapping memories')
+    .option('-l, --limit <number>', 'candidate limit', parseInteger)
+    .option('--min-similarity <number>', 'minimum similarity from 0 to 1', parseNumber)
+    .option('--max-merges <number>', 'maximum merges to perform', parseInteger)
+    .option('--apply', 'apply merges instead of dry run'),
+  'topic scope to consolidate'
+)
+  .action(async (options: MemoryCommandOptions & { minSimilarity?: number; maxMerges?: number; apply?: boolean }) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await consolidateMemories(topicKey, {
+      limit: options.limit,
+      minSimilarity: options.minSimilarity,
+      dryRun: !options.apply,
+      maxMerges: options.maxMerges,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('reflect')
+    .description('build a reflection summary from durable memories')
+    .option('-l, --limit <number>', 'memory scan limit', parseInteger)
+    .option('--min-importance <number>', 'minimum importance', parseNumber)
+    .option('--save', 'save reflection as a memory'),
+  'topic scope to reflect'
+)
+  .action(async (options: MemoryCommandOptions & { minImportance?: number; save?: boolean }) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await reflectTopic(topicKey, options.minImportance, Boolean(options.save), options.limit);
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('delete <id>')
+  .description('delete one memory by id')
+  ,
+  'topic scope to delete from'
+)
+  .action(async (id: string, options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    printJson({ ok: true, id, deleted: await deleteMemory(topicKey, id) });
+  });
+
+program
+  .command('serve')
+  .description('start the memory API and web console')
+  .option('-p, --port <number>', 'API/listen port (default: 3456)', parsePort)
+  .option('--host <host>', 'listen host (default: 127.0.0.1)')
+  .option('--dev', 'run the API and Vite development server')
+  .option('--ui-port <number>', 'Vite development port (default: 5173)', parsePort)
+  .option('--api-only', 'serve only the REST API')
+  .action(async (options: { port?: number; host?: string; dev?: boolean; uiPort?: number; apiOnly?: boolean }) => {
+    await startServer(options);
+  });
+
+program.parseAsync(process.argv).catch((error: unknown) => {
+  if (error instanceof CommanderError && error.code === 'commander.helpDisplayed') {
+    return;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`${JSON.stringify({ ok: false, error: message }, null, 2)}\n`);
+  process.exitCode = 1;
+});
+
+function parseCsv(value?: string) {
+  if (!value) {
+    return undefined;
+  }
+  const items = value.split(',').map((item) => item.trim()).filter(Boolean);
+  return items.length > 0 ? items : undefined;
+}
+
+function parseJsonObject(value: string, label: string) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid ${label}: ${message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parseNumber(value: string) {
+  const parsed = Number(value);
+  if (Number.isNaN(parsed)) {
+    throw new Error(`Invalid number: ${value}`);
+  }
+  return parsed;
+}
+
+function parseInteger(value: string) {
+  const parsed = parseInt(value, 10);
+  if (Number.isNaN(parsed)) {
+    throw new Error(`Invalid integer: ${value}`);
+  }
+  return parsed;
+}
+
+function parsePort(value: string) {
+  if (!/^\d+$/.test(value)) throw new Error(`Invalid port: ${value}`);
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) throw new Error(`Invalid port: ${value}`);
+  return parsed;
+}
+
+function printJson(payload: unknown) {
+  process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+}
+
+async function resolveContent(content: string | undefined, useStdin = false) {
+  const inlineContent = content?.trim();
+  if (inlineContent) {
+    return inlineContent;
+  }
+  if (!useStdin) {
+    throw new Error('content is required');
+  }
+  const stdinContent = (await readFromStdin()).trim();
+  if (!stdinContent) {
+    throw new Error('stdin content is empty');
+  }
+  return stdinContent;
+}
+
+async function resolveJsonInput(input: string | undefined, options: MemoryCommandOptions, fallback = '') {
+  if (options.file) {
+    return fs.readFileSync(options.file, 'utf-8');
+  }
+  const inlineInput = input?.trim();
+  if (inlineInput) {
+    return inlineInput;
+  }
+  if (options.stdin) {
+    return await readFromStdin();
+  }
+  return fallback;
+}
+
+function readString(payload: Record<string, unknown>, key: string, required = false) {
+  const value = payload[key];
+  if (value === undefined || value === null) {
+    if (required) {
+      throw new Error(`${key} is required`);
+    }
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`${key} must be a string`);
+  }
+  return value;
+}
+
+function readNumber(payload: Record<string, unknown>, key: string) {
+  const value = payload[key];
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'number') {
+    throw new Error(`${key} must be a number`);
+  }
+  return value;
+}
+
+function readBoolean(payload: Record<string, unknown>, key: string) {
+  const value = payload[key];
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'boolean') {
+    throw new Error(`${key} must be a boolean`);
+  }
+  return value;
+}
+
+function readStringArray(payload: Record<string, unknown>, key: string) {
+  const value = payload[key];
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    throw new Error(`${key} must be an array of strings`);
+  }
+  return value as string[];
+}
+
+const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) => Promise<Record<string, unknown>>> = {
+  'list-topics': async () => ({ topics: await listTopics() }),
+  'delete-topic': async (p) => ({
+    topicKey: readString(p, 'topicKey', true),
+    deleted: await deleteTopic(readString(p, 'topicKey', true) as string),
+  }),
+  'store-memory': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return { memory: await storeMemory(topicKey, {
+      content: readString(p, 'content', true) as string,
+      summary: readString(p, 'summary'),
+      memoryType: readString(p, 'memoryType'),
+      importance: readNumber(p, 'importance'),
+      tags: readStringArray(p, 'tags'),
+      people: readStringArray(p, 'people'),
+      status: readString(p, 'status'),
+      confidence: readNumber(p, 'confidence'),
+      sourceConversation: readString(p, 'sourceConversation'),
+      source: readString(p, 'source'),
+      accessCount: readNumber(p, 'accessCount'),
+      decay: readNumber(p, 'decay'),
+      version: readNumber(p, 'version'),
+    }, { allowLowImportance: readBoolean(p, 'allowLowImportance') }) };
+  },
+  'list-memories': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return listMemories(topicKey, {
+      limit: readNumber(p, 'limit'), offset: readNumber(p, 'offset'),
+      memoryTypes: readStringArray(p, 'memoryTypes'), tags: readStringArray(p, 'tags'),
+      people: readStringArray(p, 'people'), status: readStringArray(p, 'status'),
+      minImportance: readNumber(p, 'minImportance'), touch: readBoolean(p, 'touch'),
+      createdAfter: readString(p, 'createdAfter'), createdBefore: readString(p, 'createdBefore'),
+      updatedAfter: readString(p, 'updatedAfter'), updatedBefore: readString(p, 'updatedBefore'),
+      mode: readString(p, 'mode') as 'vector' | 'fts' | 'hybrid' | undefined,
+    });
+  },
+  'search-memories': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return searchMemories(topicKey, readString(p, 'query', true) as string, {
+      limit: readNumber(p, 'limit'),
+      memoryTypes: readStringArray(p, 'memoryTypes'), tags: readStringArray(p, 'tags'),
+      people: readStringArray(p, 'people'), status: readStringArray(p, 'status'),
+      minImportance: readNumber(p, 'minImportance'), touch: readBoolean(p, 'touch'),
+      createdAfter: readString(p, 'createdAfter'), createdBefore: readString(p, 'createdBefore'),
+      updatedAfter: readString(p, 'updatedAfter'), updatedBefore: readString(p, 'updatedBefore'),
+      mode: readString(p, 'mode') as 'vector' | 'fts' | 'hybrid' | undefined,
+    });
+  },
+  'retrieve-context': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return retrieveContext(topicKey, readString(p, 'query', true) as string, {
+      anchorLimit: readNumber(p, 'anchorLimit'), followupLimit: readNumber(p, 'followupLimit'),
+      minImportance: readNumber(p, 'minImportance'), touch: readBoolean(p, 'touch'),
+    });
+  },
+  'get-memory': async (p) => ({
+    memory: await getMemory(
+      requireTopicKey(readString(p, 'topicKey', true)),
+      readString(p, 'id', true) as string,
+      readBoolean(p, 'touch') !== false,
+    ),
+  }),
+  'update-memory': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return { memory: await updateMemory(topicKey, readString(p, 'id', true) as string, {
+      content: readString(p, 'content'), summary: readString(p, 'summary'),
+      memoryType: readString(p, 'memoryType'), importance: readNumber(p, 'importance'),
+      tags: readStringArray(p, 'tags'), people: readStringArray(p, 'people'),
+      status: readString(p, 'status'), confidence: readNumber(p, 'confidence'),
+      sourceConversation: readString(p, 'sourceConversation'), source: readString(p, 'source'),
+      accessCount: readNumber(p, 'accessCount'), decay: readNumber(p, 'decay'),
+      version: readNumber(p, 'version'),
+    }) };
+  },
+  'delete-memory': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    const id = readString(p, 'id', true) as string;
+    return { id, deleted: await deleteMemory(topicKey, id) };
+  },
+  'merge-memory': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return { merged: await mergeMemory(topicKey,
+      readString(p, 'targetId', true) as string, readString(p, 'sourceId', true) as string, {
+        summary: readString(p, 'summary'), memoryType: readString(p, 'memoryType'),
+        importance: readNumber(p, 'importance'),
+        tags: readStringArray(p, 'tags'), people: readStringArray(p, 'people'),
+        status: readString(p, 'status'), confidence: readNumber(p, 'confidence'),
+        sourceConversation: readString(p, 'sourceConversation'), source: readString(p, 'source'),
+        decay: readNumber(p, 'decay'),
+      }) };
+  },
+  'consolidate-memories': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return consolidateMemories(topicKey, {
+      limit: readNumber(p, 'limit'), minSimilarity: readNumber(p, 'minSimilarity'),
+      dryRun: readBoolean(p, 'dryRun'), maxMerges: readNumber(p, 'maxMerges'),
+    });
+  },
+  'reflect-topic': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return reflectTopic(topicKey, readNumber(p, 'minImportance'), readBoolean(p, 'save'), readNumber(p, 'limit'));
+  },
+  'extract-conversation': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return extractConversationMemories(topicKey, readString(p, 'conversation', true) as string, {
+      sourceConversation: readString(p, 'sourceConversation'), source: readString(p, 'source'),
+      minImportance: readNumber(p, 'minImportance'), limit: readNumber(p, 'limit'),
+      skipSimilar: readNumber(p, 'skipSimilar'),
+    });
+  },
+  'capture-conversation': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return captureConversationMemories(topicKey, readString(p, 'conversation', true) as string, {
+      memoryType: readString(p, 'memoryType'), importance: readNumber(p, 'importance'),
+      tags: readStringArray(p, 'tags'), people: readStringArray(p, 'people'),
+      status: readString(p, 'status'), confidence: readNumber(p, 'confidence'),
+      sourceConversation: readString(p, 'sourceConversation'), source: readString(p, 'source'),
+      minImportance: readNumber(p, 'minImportance'), limit: readNumber(p, 'limit'),
+      skipSimilar: readNumber(p, 'skipSimilar'), allowLowImportance: readBoolean(p, 'allowLowImportance'),
+    });
+  },
+  'export-topic': async (p) => exportTopic(requireTopicKey(readString(p, 'topicKey', true))),
+  'import-topic': async (p) => importTopic(p as never, {
+    topicKey: requireTopicKey(readString(p, 'topicKey', true)),
+    mode: readString(p, 'mode') as 'merge' | 'replace' | undefined,
+    regenerateIds: readBoolean(p, 'regenerateIds'),
+    skipSimilar: readNumber(p, 'skipSimilar'),
+  }),
+  'prune-memories': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return pruneMemories(topicKey, {
+      maxImportance: readNumber(p, 'maxImportance'), maxAgeDays: readNumber(p, 'maxAgeDays'),
+      maxAccessCount: readNumber(p, 'maxAccessCount'),
+      memoryTypes: readStringArray(p, 'memoryTypes'), excludeMemoryTypes: readStringArray(p, 'excludeMemoryTypes'),
+      dryRun: readBoolean(p, 'dryRun'),
+    });
+  },
+};
+
+async function callMemoryTool(toolName: string, payload: Record<string, unknown>) {
+  const handler = MEMORY_TOOL_HANDLERS[toolName];
+  if (!handler) throw new Error(`Unknown tool: ${toolName}`);
+  return handler(payload);
+}
+
+function readFromStdin() {
+  return new Promise<string>((resolve, reject) => {
+    let result = '';
+    process.stdin.setEncoding('utf-8');
+    process.stdin.on('data', (chunk) => {
+      result += chunk;
+    });
+    process.stdin.on('end', () => {
+      resolve(result);
+    });
+    process.stdin.on('error', reject);
+  });
+}

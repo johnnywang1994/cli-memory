@@ -1,0 +1,63 @@
+export const MEMORY_TYPE_VALUES = ['Preference', 'Fact', 'Relationship', 'Goal', 'Decision', 'Task', 'Reflection'] as const;
+
+export type MemoryRow = {
+  id: string;
+  topicKey: string;
+  content: string;
+  summary: string;
+  memoryType: string;
+  importance: number;
+  tagsJson: string;
+  tagsText: string;
+  peopleJson: string;
+  peopleText: string;
+  status: string;
+  confidence: number;
+  sourceConversation: string | null;
+  source: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastAccess: string;
+  accessCount: number;
+  decay: number;
+  version: number;
+  searchableText: string;
+  vector: number[];
+};
+
+export type MemoryRecord = {
+  id: string;
+  topicKey: string;
+  content: string;
+  summary: string;
+  memoryType: string;
+  importance: number;
+  tags: string[];
+  people: string[];
+  status: string;
+  confidence: number;
+  sourceConversation: string | null;
+  source: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastAccess: string;
+  accessCount: number;
+  decay: number;
+  version: number;
+  distance?: number;
+  hybridScore?: number;
+  vectorRank?: number;
+  ftsRank?: number;
+};
+
+export type MemoryFilterInput = {
+  memoryTypes?: string[];
+  tags?: string[];
+  people?: string[];
+  status?: string[];
+  minImportance?: number;
+  createdAfter?: string;
+  createdBefore?: string;
+  updatedAfter?: string;
+  updatedBefore?: string;
+};

@@ -1,0 +1,128 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { createServer, formatHttpUrl, validateServeOptions } = require('../bin/lib/memory-server');
+
+const record = {
+  id: 'm1', topicKey: 'project', content: 'Ship the console', summary: 'Ship console',
+  memoryType: 'Task', importance: 8, tags: ['mvp'], people: [], status: 'active', confidence: 0.8,
+  source: 'test', sourceConversation: null, createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-02T00:00:00.000Z', lastAccess: '2026-01-02T00:00:00.000Z',
+  accessCount: 2, version: 3, decay: 0.01,
+};
+
+function service(overrides = {}) {
+  return {
+    listTopics: async () => [{ topicKey: 'project', memoryCount: 1, updatedAt: record.updatedAt, lastMemoryAt: record.updatedAt }],
+    listMemories: async () => ({ topicKey: 'project', total: 1, limit: 50, offset: 0, memories: [record] }),
+    searchMemories: async () => ({ topicKey: 'project', query: 'ship', mode: 'hybrid', total: 1, memories: [record] }),
+    getMemory: async (_topic, id) => id === record.id ? record : null,
+    storeMemory: async () => record,
+    updateMemory: async (_topic, id) => id === record.id ? record : null,
+    deleteMemory: async (_topic, id) => id === record.id,
+    deleteTopic: async (topic) => topic === 'project',
+    ...overrides,
+  };
+}
+
+async function withServer(t, options) {
+  const server = createServer(options).listen(0, '127.0.0.1');
+  await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test('management detail returns the complete DTO and API misses stay JSON', async (t) => {
+  const base = await withServer(t, { service: service(), apiOnly: true });
+  const detail = await fetch(`${base}/api/topics/project/memories/m1`);
+  assert.equal(detail.status, 200);
+  const body = await detail.json();
+  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tags', 'people', 'status', 'confidence', 'source', 'sourceConversation', 'createdAt', 'updatedAt', 'lastAccess', 'accessCount', 'version', 'decay']) {
+    assert.ok(Object.hasOwn(body.data, field), field);
+  }
+  const missing = await fetch(`${base}/api/unknown`);
+  assert.equal(missing.status, 404);
+  assert.match(missing.headers.get('content-type'), /json/);
+});
+
+test('does not grant cross-origin access', async (t) => {
+  const base = await withServer(t, { service: service(), apiOnly: true });
+  const response = await fetch(`${base}/api/topics`, { headers: { Origin: 'https://attacker.example' } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('access-control-allow-origin'), null);
+});
+
+test('rejects malformed memory fields before calling the service', async (t) => {
+  let calls = 0;
+  const base = await withServer(t, { service: service({ storeMemory: async () => { calls += 1; return record; } }), apiOnly: true });
+  const invalidBodies = [
+    { content: 'x', summary: 4 },
+    { content: 'x', memoryType: 'Unknown' },
+    { content: 'x', importance: '8' },
+    { content: 'x', confidence: 2 },
+    { content: 'x', tags: 'tag' },
+    { content: 'x', people: [3] },
+    { content: 'x', source: [] },
+    { content: ['not', 'text'] },
+  ];
+  for (const body of invalidBodies) {
+    const response = await fetch(`${base}/api/topics/project/memories`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal((await response.json()).error.code, 'INVALID_INPUT');
+  }
+  assert.equal(calls, 0);
+});
+
+test('rejects malformed search and override fields as INVALID_INPUT', async (t) => {
+  const base = await withServer(t, { service: service(), apiOnly: true });
+  for (const body of [{ query: [] }, { query: 'x', limit: 2.5 }]) {
+    const response = await fetch(`${base}/api/topics/project/search`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, 'INVALID_INPUT');
+  }
+  const override = await fetch(`${base}/api/topics/project/memories`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: 'x', allowLowImportance: 'yes' }),
+  });
+  assert.equal(override.status, 400);
+});
+
+test('upsert and batch only pass an explicit low-importance override', async (t) => {
+  const calls = [];
+  const base = await withServer(t, { service: service({ storeMemory: async (_topic, _input, options) => { calls.push(options); return record; } }), apiOnly: true });
+  await fetch(`${base}/api/memory/upsert`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ table: 'project', text: 'one', metadata: { importance: 6 } }) });
+  await fetch(`${base}/api/memory/batch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ table: 'project', allowLowImportance: true, items: [{ text: 'two', metadata: { importance: 6 } }] }) });
+  assert.deepEqual(calls, [{ allowLowImportance: false }, { allowLowImportance: true }]);
+});
+
+test('topic deletion requires the exact topic and missing deletes are 404', async (t) => {
+  const base = await withServer(t, { service: service(), apiOnly: true });
+  assert.equal((await fetch(`${base}/api/topics/project?confirm=true`, { method: 'DELETE' })).status, 400);
+  assert.equal((await fetch(`${base}/api/topics/missing?confirm=missing`, { method: 'DELETE' })).status, 404);
+});
+
+test('SPA fallback serves non-API paths', async (t) => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'cli-memory-web-'));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
+  await fs.promises.writeFile(path.join(root, 'index.html'), '<main>memory console</main>');
+  const base = await withServer(t, { service: service(), webRoot: root });
+  assert.match(await (await fetch(`${base}/anything`)).text(), /memory console/);
+  assert.equal((await fetch(`${base}/api/anything`)).status, 404);
+});
+
+test('serve options reject conflicts and invalid ports before startup', () => {
+  assert.throws(() => validateServeOptions({ port: 0 }), /port/);
+  assert.throws(() => validateServeOptions({ dev: true, apiOnly: true }), /cannot/);
+  assert.throws(() => validateServeOptions({ uiPort: 5000 }), /requires --dev/);
+  assert.throws(() => validateServeOptions({ dev: true, port: 5000, uiPort: 5000 }), /different/);
+});
+
+test('HTTP URL formatting brackets IPv6 without changing ordinary hosts', () => {
+  assert.equal(formatHttpUrl('::1', 3456, '/api'), 'http://[::1]:3456/api');
+  assert.equal(formatHttpUrl('127.0.0.1', 3456), 'http://127.0.0.1:3456');
+});

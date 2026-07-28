@@ -1,0 +1,74 @@
+{
+  "name": "cli-memory",
+  "version": "1.0.0",
+  "description": "Local-first, private long-term memory for AI agents. Everything runs on your machine — data never leaves your disk. Backed by LanceDB and Ollama embeddings",
+  "bin": {
+    "cli-memory": "./bin/cli-memory.js"
+  },
+  "main": "./bin/lib/memory.js",
+  "files": [
+    "bin",
+    "web/dist",
+    "docs",
+    "skills",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "npm run build:server && npm run build:web",
+    "build:server": "tsc",
+    "build:web": "tsc -p web/tsconfig.json && vite build --config web/vite.config.ts",
+    "dev": "npm run build:server && node bin/cli-memory.js serve --dev",
+    "test": "npm run build && node --test test/*.test.js && vitest run --config web/vite.config.ts",
+    "prepack": "npm run build"
+  },
+  "license": "MIT",
+  "author": "Johnny Wang",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/johnnywang1994/cli-memory.git"
+  },
+  "homepage": "https://github.com/johnnywang1994/cli-memory#readme",
+  "bugs": {
+    "url": "https://github.com/johnnywang1994/cli-memory/issues"
+  },
+  "keywords": [
+    "memory",
+    "cli",
+    "lancedb",
+    "ollama",
+    "embeddings",
+    "vector-search",
+    "long-term-memory",
+    "agent",
+    "ai"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@lancedb/lancedb": "0.31.0",
+    "apache-arrow": "18.1.0",
+    "@vitejs/plugin-react": "4.7.0",
+    "commander": "11.1.0",
+    "dotenv": "17.4.2",
+    "express": "4.22.2",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "vite": "6.4.3"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.0",
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.10.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.3.3",
+    "vitest": "^3.1.4"
+  },
+  "overrides": {
+    "sharp": "0.35.0"
+  }
+}

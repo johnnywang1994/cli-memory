@@ -1,0 +1,88 @@
+import { escapeSqlString, toMemoryRecord } from './db';
+import type { MemoryFilterInput, MemoryRecord } from './types';
+import {
+  computeAccessWeight,
+  computeRecencyWeight,
+  normalizeImportance,
+  normalizeMemoryType,
+  normalizePeople,
+  normalizeStatus,
+  normalizeTags,
+} from './utils';
+
+export function buildFilterClause(input: MemoryFilterInput): string | undefined {
+  const clauses: string[] = [];
+  const memoryTypes = normalizeTags(input.memoryTypes).map((memoryType) => normalizeMemoryType(memoryType));
+  const tags = normalizeTags(input.tags);
+  const people = normalizePeople(input.people);
+  const statuses = normalizeTags(input.status).map((status) => normalizeStatus(status));
+
+  if (memoryTypes.length > 0) {
+    clauses.push(`(${memoryTypes.map((memoryType) => `memoryType = '${escapeSqlString(memoryType)}'`).join(' OR ')})`);
+  }
+  if (statuses.length > 0) {
+    clauses.push(`(${statuses.map((status) => `status = '${escapeSqlString(status)}'`).join(' OR ')})`);
+  }
+  if (input.minImportance !== undefined) {
+    clauses.push(`importance >= ${normalizeImportance(input.minImportance)}`);
+  }
+  for (const tag of tags) {
+    clauses.push(`tagsText LIKE '%|${escapeSqlString(tag.toLowerCase())}|%'`);
+  }
+  for (const person of people) {
+    clauses.push(`peopleText LIKE '%|${escapeSqlString(person.toLowerCase())}|%'`);
+  }
+  if (input.createdAfter) {
+    clauses.push(`createdAt >= '${escapeSqlString(input.createdAfter)}'`);
+  }
+  if (input.createdBefore) {
+    clauses.push(`createdAt <= '${escapeSqlString(input.createdBefore)}'`);
+  }
+  if (input.updatedAfter) {
+    clauses.push(`updatedAt >= '${escapeSqlString(input.updatedAfter)}'`);
+  }
+  if (input.updatedBefore) {
+    clauses.push(`updatedAt <= '${escapeSqlString(input.updatedBefore)}'`);
+  }
+
+  return clauses.length > 0 ? clauses.join(' AND ') : undefined;
+}
+
+export function rerankSearchResults(vectorRows: Record<string, unknown>[], ftsRows: Record<string, unknown>[], limit: number): MemoryRecord[] {
+  const merged = new Map<string, { row: Record<string, unknown>; vectorRank?: number; ftsRank?: number; reciprocalRank: number }>();
+
+  const applyRanks = (rows: Record<string, unknown>[], key: 'vectorRank' | 'ftsRank') => {
+    rows.forEach((row, index) => {
+      const id = String(row.id ?? '');
+      if (!id) {
+        return;
+      }
+      const existing = merged.get(id) ?? { row, reciprocalRank: 0 };
+      existing.row = row;
+      existing[key] = index + 1;
+      existing.reciprocalRank += 1 / (60 + index + 1);
+      merged.set(id, existing);
+    });
+  };
+
+  applyRanks(vectorRows, 'vectorRank');
+  applyRanks(ftsRows, 'ftsRank');
+
+  return [...merged.values()]
+    .map((entry) => {
+      const record = toMemoryRecord(entry.row);
+      const importanceWeight = 0.5 + record.importance / 10;
+      const confidenceWeight = 0.5 + record.confidence / 2;
+      const recencyWeight = computeRecencyWeight(record.updatedAt || record.createdAt, record.decay);
+      const accessWeight = computeAccessWeight(record.accessCount);
+      const hybridScore = entry.reciprocalRank * importanceWeight * confidenceWeight * recencyWeight * accessWeight;
+      return {
+        ...record,
+        hybridScore,
+        vectorRank: entry.vectorRank,
+        ftsRank: entry.ftsRank,
+      };
+    })
+    .sort((left, right) => (right.hybridScore ?? 0) - (left.hybridScore ?? 0))
+    .slice(0, limit);
+}

@@ -1,0 +1,57 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { expect, test, vi } from 'vitest';
+import App from './App';
+import type { Memory } from './api';
+
+const memory = (topic: string): Memory => ({
+  id: topic, topic, topicKey: topic, content: `${topic} content`, summary: `${topic} memory`,
+  memoryType: 'Fact', importance: 8, tags: [], people: [], status: 'active', confidence: 0.8,
+  source: null, sourceConversation: null, createdAt: '', updatedAt: '', lastAccess: '', accessCount: 0, version: 1, decay: 0.01,
+});
+const response = (data: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify({ success: status < 400, data }), { status, headers: { 'content-type': 'application/json' } }));
+
+test('a stale topic response cannot overwrite the newly selected topic', async () => {
+  let resolveFirst!: (value: Response) => void;
+  const first = new Promise<Response>((resolve) => { resolveFirst = resolve; });
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+    const url = String(input);
+    if (url === '/api/topics') return response([
+      { topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null },
+      { topicKey: 'beta', memoryCount: 1, updatedAt: null, lastMemoryAt: null },
+    ]);
+    if (url.includes('/alpha/memories')) return first;
+    if (url.includes('/beta/memories')) return response({ memories: [memory('beta')], total: 1, limit: 50, offset: 0 });
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /beta 1/i }));
+  expect(await screen.findByText('beta memory')).toBeVisible();
+  resolveFirst(new Response(JSON.stringify({ success: true, data: { memories: [memory('alpha')], total: 1, limit: 50, offset: 0 } })));
+  await waitFor(() => expect(screen.queryByText('alpha memory')).not.toBeInTheDocument());
+  expect(screen.getByText('beta memory')).toBeVisible();
+});
+
+test('Escape closes a detail dialog', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input) => String(input) === '/api/topics'
+    ? response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }])
+    : response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 }));
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /alpha memory/i }));
+  const dialog = screen.getByRole('dialog');
+  fireEvent.keyDown(dialog, { key: 'Escape' });
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
+
+test('memory delete failures close the dialog and surface an accessible error', async () => {
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    if (String(input) === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (init?.method === 'DELETE') return Promise.resolve(new Response(JSON.stringify({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Delete failed' } }), { status: 500 }));
+    return response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 });
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /alpha memory/i }));
+  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Delete failed');
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});

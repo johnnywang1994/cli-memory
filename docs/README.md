@@ -1,0 +1,127 @@
+# cli-memory
+
+Local-first, private long-term memory for AI agents. Everything runs on your machine — data never leaves your disk.
+
+## Install
+
+```bash
+npm install
+npm run build
+npm link
+```
+
+The installed binary is `cli-memory`.
+
+## Requirements
+
+- Node.js
+- A local Ollama service
+- An embedding model such as `nomic-embed-text`
+- A writable LanceDB data directory
+
+## Configuration
+
+Create a `.env` file in one of these locations (listed by priority, later locations
+won't override values already set):
+
+| Priority | Location | Scope |
+|---|---|---|
+| 1 (highest) | Shell environment variables | Session |
+| 2 | `$(pwd)/.env` | Per-project |
+| 3 | `~/.config/cli-memory/.env` | Per-user global |
+| 4 (fallback) | Package root `.env` (development only) | Package |
+
+The CLI scans these locations at startup in reverse order so that project-level
+settings override user defaults. Existing shell variables always win.
+
+- `MEMORY_LANCEDB_URI`: LanceDB directory; defaults to `~/.config/cli-memory/memory-lancedb`.
+- `OLLAMA_BASE_URL`: defaults to `http://127.0.0.1:11434`.
+- `OLLAMA_EMBEDDING_MODEL`: defaults to `nomic-embed-text`.
+- `MEMORY_API_KEY`: when set, REST requests require `Authorization: Bearer <key>`.
+
+## Usage
+
+```bash
+cli-memory --help
+cli-memory root
+cli-memory tools
+cli-memory skill install opencode
+cli-memory topic list
+cli-memory store "The user prefers warm water" --topic health --memory-type Preference --importance 8
+cli-memory search "warm water" --topic health
+cli-memory call store-memory '{"topicKey":"pokemon","content":"The favorite Pokémon is Gengar","memoryType":"Preference","importance":8}'
+cli-memory serve
+```
+
+`serve` starts the production API and Memory Console on one origin at
+`http://127.0.0.1:3456`. Use `serve --dev` for Vite HMR and an API proxy, or
+`serve --api-only` to omit the UI. Run `cli-memory serve --help` for host and
+port options. Set `MEMORY_API_KEY` before binding to a non-loopback interface.
+
+All commands emit JSON except the long-running server. Every memory read or write requires an explicit topic. Long-term writes require importance 7 or higher unless explicitly overridden.
+
+### Install the agent skill
+
+Install the bundled `cli-memory` Agent Skill for one supported agent in user scope:
+
+```bash
+cli-memory skill install <opencode|claude|codex|copilot>
+```
+
+| Target | Destination |
+|---|---|
+| `opencode` | `~/.config/opencode/skills/cli-memory/SKILL.md` |
+| `claude` | `~/.claude/skills/cli-memory/SKILL.md` |
+| `codex` | `~/.codex/skills/cli-memory/SKILL.md` |
+| `copilot` | `~/.copilot/skills/cli-memory/SKILL.md` |
+
+The installer creates missing parent directories and returns JSON with `installed`, `unchanged`, or `overwritten` status. It leaves an existing different `SKILL.md` unchanged unless `--force` is supplied; forced replacement is atomic and preserves other files in the skill directory. Symlink destinations are always rejected. Restart the target agent after installation so it reloads the skill.
+
+### Agent workflow
+
+```bash
+cli-memory tools
+cli-memory call store-memory '{"topicKey":"health","content":"The user prefers warm water","memoryType":"Preference","importance":8}'
+cli-memory call search-memories '{"topicKey":"health","query":"warm water","limit":5}'
+cli-memory call retrieve-context '{"topicKey":"health","query":"user health preferences"}'
+```
+
+### Main commands
+
+- `root`
+- `skill install <opencode|claude|codex|copilot> [--force]`
+- `topic list`
+- `topic delete <topicKey>`
+- `serve [-p, --port <port=3456>] [--host <host>] [--dev] [--ui-port <port=5173>] [--api-only]`
+- `tools [toolName]`
+- `call <toolName> [json]`
+- `list --topic <topicKey> [--limit N] [--offset N] [--memory-types <csv>] [--tags <csv>] [--people <csv>] [--status <csv>] [--min-importance N] [--created-after <iso>] [--created-before <iso>] [--updated-after <iso>] [--updated-before <iso>] [--touch]`
+- `search <query> --topic <topicKey> [--search-mode hybrid|vector|fts] [--limit N] [--memory-types <csv>] [--tags <csv>] [--people <csv>] [--status <csv>] [--min-importance N] [--created-after <iso>] [--created-before <iso>] [--updated-after <iso>] [--updated-before <iso>] [--no-touch]`
+- `retrieve-context <query> --topic <topicKey> [--anchor-limit N] [--followup-limit N] [--min-importance N] [--no-touch]`
+- `get <id> --topic <topicKey>`
+- `store [content] --topic <topicKey> [--memory-type <type>] [--importance N] [--tags <csv>] [--people <csv>] [--stdin]`
+- `update <id> [content] --topic <topicKey> [--stdin]`
+- `delete <id> --topic <topicKey>`
+- `extract [conversation] --topic <topicKey> [--limit N] [--min-importance N] [--skip-similar N] [--source-conversation <id>] [--stdin]`
+- `capture [conversation] --topic <topicKey> [--limit N] [--min-importance N] [--skip-similar N] [--memory-type <type>] [--importance N] [--tags <csv>] [--people <csv>] [--confidence N] [--allow-low-importance] [--stdin]`
+- `merge <targetId> <sourceId> --topic <topicKey> [--summary <text>] [--memory-type <type>] [--importance N] [--tags <csv>] [--people <csv>]`
+- `consolidate --topic <topicKey> [--limit N] [--min-similarity N] [--max-merges N] [--apply]`
+- `reflect --topic <topicKey> [--limit N] [--min-importance N] [--save]`
+- `export --topic <topicKey> [--output <file>]`
+- `import --topic <topicKey> [--file <file> | --stdin] [--mode merge|replace] [--regenerate-ids] [--skip-similar N]`
+- `prune --topic <topicKey> [--max-importance N] [--max-age-days N] [--max-access-count N] [--memory-types <csv>] [--exclude-memory-types <csv>] [--apply]`
+
+### Agent behavior
+
+- Every command outputs JSON except the long-running REST server.
+- Every memory read or write requires an explicit topic, so concurrent agents do not share implicit state.
+- Long-term writes require `importance >= 7`; use `--allow-low-importance` only for intentional exceptions.
+- `extract` previews neutral sentence-level candidates. `capture` requires an explicit memory type and importance before writing them.
+- `export` and `import` support backup, restore, and topic migration.
+- `prune` and `consolidate` are dry runs unless `--apply` is supplied.
+- Search supports `fts`, `vector`, and `hybrid`; `retrieve-context` performs anchor and follow-up retrieval.
+- `list` and `search` accept `--created-after`, `--created-before`, `--updated-after`, and `--updated-before` with ISO 8601 timestamps for time-window filtering. The same parameters are available in `call list-memories` and `call search-memories`.
+- `tools` and `call` provide discovery and JSON invocation for agent automation.
+- `store`, `update`, `extract`, `capture`, `call`, and `import` support pipe-based workflows through `--stdin` where applicable.
+
+See [memory-server.md](memory-server.md) for the REST API.

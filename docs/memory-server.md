@@ -1,0 +1,108 @@
+# Memory server and console
+
+`cli-memory serve` runs the Express API and built React console from one origin.
+
+```bash
+npm run build
+cli-memory serve                         # http://127.0.0.1:3456
+cli-memory serve --host 0.0.0.0 -p 8080 # remote access; use MEMORY_API_KEY
+cli-memory serve --dev --ui-port 5173   # API plus Vite and /api proxy
+cli-memory serve --api-only             # REST API only
+```
+
+Production startup fails with a build instruction when `web/dist/index.html`
+is missing. Development and API processes shut down together on SIGINT or
+SIGTERM. `--dev` conflicts with `--api-only`; `--ui-port` is development-only.
+
+## Authentication
+
+Set `MEMORY_API_KEY` to require `Authorization: Bearer <key>` on every `/api`
+request. The console keeps a supplied key in `sessionStorage` only. Startup
+prints auth state but never prints the key. A warning is emitted when an
+unauthenticated server binds to a non-loopback host.
+
+All responses use one envelope:
+
+```json
+{"success":true,"data":{}}
+{"success":false,"error":{"code":"NOT_FOUND","message":"Memory not found"}}
+```
+
+Validation and long-term importance policy failures return 400, authentication
+failures return 401, and missing resources/routes return 404. Unknown API paths
+always return JSON; only non-API paths receive the SPA fallback.
+
+## Management API
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/api/topics` | Topics with counts and update timestamps |
+| DELETE | `/api/topics/:topic?confirm=:topic` | Delete topic; confirmation must exactly match |
+| GET | `/api/topics/:topic/memories?limit=50&offset=0` | Paginated memories (see time filters below) |
+| POST | `/api/topics/:topic/memories` | Create memory |
+| POST | `/api/topics/:topic/search` | Scoped search (`query`, optional `limit`, see time filters below) |
+| GET | `/api/topics/:topic/memories/:id` | Complete memory detail |
+| PATCH | `/api/topics/:topic/memories/:id` | Partial metadata/content update |
+| DELETE | `/api/topics/:topic/memories/:id` | Delete memory |
+
+Create and update fields are `content`, `summary`, `memoryType`, `importance`,
+`tags`, `people`, `status`, `confidence`, `source`, and `sourceConversation`.
+Create defaults are Fact, importance 8, confidence 0.8, and active status.
+Long-term creates require importance 7 or greater. API automation may explicitly
+send `allowLowImportance: true`; omission or `false` never bypasses the policy.
+
+Detail/list records include `id`, `topic`, `topicKey`, `content`, `summary`,
+`memoryType`, `importance`, `tags`, `people`, `status`, `confidence`, `source`,
+`sourceConversation`, `createdAt`, `updatedAt`, `lastAccess`, `accessCount`,
+`version`, and `decay`. Legacy `text` and `metadata` fields are also present.
+
+### Time-based filtering
+
+List and search endpoints accept optional ISO 8601 date/time query parameters
+to narrow results by creation or update time:
+
+| Parameter | Type | Description |
+|---|---|---|
+| `createdAfter` | string | Return memories created at or after this ISO timestamp |
+| `createdBefore` | string | Return memories created at or before this ISO timestamp |
+| `updatedAfter` | string | Return memories updated at or after this ISO timestamp |
+| `updatedBefore` | string | Return memories updated at or before this ISO timestamp |
+
+GET endpoints use query string parameters; POST endpoints use the same names in
+the JSON body. Combine multiple parameters to define a time window:
+
+```bash
+GET /api/topics/health/memories?createdAfter=2026-01-01T00:00:00Z&createdBefore=2026-06-30T23:59:59Z
+
+POST /api/topics/health/search
+{"query":"diet","createdAfter":"2026-06-01T00:00:00Z","updatedBefore":"2026-07-01T00:00:00Z"}
+```
+
+## Compatible routes
+
+Existing integrations may continue to use:
+
+- `GET /api/memory/tables`
+- `GET /api/memory/table/:table`
+- `GET /api/memory/table/:table/rows`
+- `GET|PATCH|DELETE /api/memory/:table/:id`
+- `POST /api/memory/search`
+- `POST /api/memory/upsert`
+- `POST /api/memory/batch`
+- `DELETE /api/memory/:table?confirm=true`
+
+`upsert` preserves its existing update behavior. New upsert/batch records obey
+the same importance policy unless the top-level request explicitly includes
+`allowLowImportance: true`.
+
+## Development
+
+Server TypeScript remains CommonJS (`tsconfig.json`). The Vite application is
+isolated under `web/` with its own ESM TypeScript config. Useful commands:
+
+```bash
+npm run build
+npm run dev
+npm test
+npm pack --dry-run
+```
