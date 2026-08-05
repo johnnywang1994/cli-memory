@@ -1,6 +1,6 @@
 {
   "name": "cli-memory",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Local-first, private long-term memory for AI agents. Everything runs on your machine — data never leaves your disk. Backed by LanceDB and Ollama embeddings",
   "bin": {
     "cli-memory": "./bin/cli-memory.js"
