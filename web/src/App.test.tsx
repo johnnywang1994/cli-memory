@@ -55,3 +55,41 @@ test('memory delete failures close the dialog and surface an accessible error', 
   expect(await screen.findByRole('alert')).toHaveTextContent('Delete failed');
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 });
+
+test('shows a reindex button when list results include vector compatibility metadata', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const url = String(input);
+    if (url === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (url.includes('/alpha/reindex')) return response({ topicKey: 'alpha', mode: 'stale', total: 1, reindexed: 1, limit: 100, offset: 0, activeEmbedding: { embeddingModel: 'test', embeddingVersion: 'v1' } });
+    return response({
+      memories: [memory('alpha')],
+      total: 1,
+      limit: 50,
+      offset: 0,
+      vectorCompatibility: { activeEmbedding: { embeddingModel: 'test', embeddingVersion: 'v1' }, compatibleCount: 0, incompatibleCount: 1, legacyCount: 1 },
+      reindexHint: 'Run: cli-memory reindex --topic alpha --mode stale',
+    });
+  });
+  render(<App />);
+  const button = await screen.findByRole('button', { name: 'Reindex stale vectors' });
+  expect(screen.getByRole('status')).toHaveTextContent('Vector compatibility: 0 compatible, 1 incompatible, 1 legacy.');
+  fireEvent.click(button);
+  await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/topics/alpha/reindex', expect.objectContaining({ method: 'POST' })));
+});
+
+test('shows a migrate schema button when a topic read requires migration', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const url = String(input);
+    if (url === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (url.includes('/alpha/migrate-schema')) return response({ topicKey: 'alpha', migrated: true, reason: 'rebuilt' });
+    if (url.includes('/alpha/memories')) {
+      return Promise.resolve(new Response(JSON.stringify({ success: false, error: { code: 'SCHEMA_MIGRATION_REQUIRED', message: "Topic 'alpha' requires schema migration. Run: cli-memory migrate-schema --topic alpha" } }), { status: 409, headers: { 'content-type': 'application/json' } }));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  render(<App />);
+  const button = await screen.findByRole('button', { name: 'Migrate schema' });
+  expect(screen.getByRole('alert')).toHaveTextContent('requires schema migration');
+  fireEvent.click(button);
+  await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/topics/alpha/migrate-schema', expect.objectContaining({ method: 'POST' })));
+});

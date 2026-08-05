@@ -41,6 +41,8 @@ export const MEMORY_SELECT_COLUMNS = [
   'accessCount',
   'decay',
   'version',
+  'embeddingModel',
+  'embeddingVersion',
 ] as const;
 
 const REQUIRED_FIELDS: Array<lancedb.AddColumnsSql> = [
@@ -58,7 +60,11 @@ const REQUIRED_FIELDS: Array<lancedb.AddColumnsSql> = [
   { name: 'decay', valueSql: `${DEFAULT_DECAY}` },
   { name: 'version', valueSql: '1' },
   { name: 'searchableText', valueSql: 'content' },
+  { name: 'embeddingModel', valueSql: "''" },
+  { name: 'embeddingVersion', valueSql: "''" },
 ];
+
+const BROKEN_NULL_TYPE_ID = 1;
 
 const INDEX_BUILDERS: Array<{ name: string; create: (table: lancedb.Table) => Promise<void> }> = [
   { name: 'searchableText_idx', create: (table) => table.createIndex('searchableText', { config: lancedb.Index.fts() }) },
@@ -101,8 +107,11 @@ export async function getReadyTopicTable(topicKey: string): Promise<lancedb.Tabl
   if (!table) {
     return null;
   }
-  await ensureTableReady(table);
-  return table;
+  return ensureTableReady(topicKey, table);
+}
+
+function buildSchemaMigrationError(topicKey: string) {
+  return new Error(`Topic '${topicKey}' requires schema migration. Run: cli-memory migrate-schema --topic ${topicKey}`);
 }
 
 export async function ensureTopicTable(topicKey: string, row: MemoryRow): Promise<lancedb.Table> {
@@ -110,12 +119,10 @@ export async function ensureTopicTable(topicKey: string, row: MemoryRow): Promis
   const tableName = getTopicTableName(topicKey);
   const existing = await getTopicTable(topicKey);
   if (existing) {
-    await ensureTableReady(existing);
-    return existing;
+    return ensureTableReady(topicKey, existing);
   }
   const table = await db.createTable(tableName, [row], { mode: 'create' });
-  await ensureTableReady(table);
-  return table;
+  return ensureTableReady(topicKey, table);
 }
 
 export async function listTopicTables(): Promise<Array<{ topicKey: string; tableName: string }>> {
@@ -245,6 +252,8 @@ function buildMigratedValues(row: Record<string, unknown>) {
     accessCount,
     decay,
     version,
+    embeddingModel: parseString((row as Record<string, unknown>).embeddingModel ?? (row as Record<string, unknown>).embeddingModelText, ''),
+    embeddingVersion: parseString((row as Record<string, unknown>).embeddingVersion ?? (row as Record<string, unknown>).embeddingVersionText, ''),
     searchableText: buildSearchableText({
       summary,
       content,
@@ -257,12 +266,123 @@ function buildMigratedValues(row: Record<string, unknown>) {
   };
 }
 
-async function ensureTableSchema(table: lancedb.Table): Promise<void> {
+function fieldHasBrokenNullType(field: { type?: { typeId?: number } }) {
+  return field.type?.typeId === BROKEN_NULL_TYPE_ID;
+}
+
+function schemaNeedsTopicMigration(schema: { fields: Array<{ name: string; type?: { typeId?: number } }> }) {
+  const fieldMap = new Map(schema.fields.map((field) => [field.name, field]));
+  if (fieldMap.has('embeddingModelText') || fieldMap.has('embeddingVersionText')) {
+    return true;
+  }
+  const embeddingModelField = fieldMap.get('embeddingModel');
+  const embeddingVersionField = fieldMap.get('embeddingVersion');
+  return Boolean(
+    (embeddingModelField && fieldHasBrokenNullType(embeddingModelField))
+    || (embeddingVersionField && fieldHasBrokenNullType(embeddingVersionField))
+  );
+}
+
+function listMissingRequiredFields(schema: { fields: Array<{ name: string }> }) {
+  const existingColumns = new Set(schema.fields.map((field) => field.name));
+  return REQUIRED_FIELDS.filter((field) => !existingColumns.has(field.name));
+}
+
+function parseVector(value: unknown): number[] {
+  const raw = Array.isArray(value)
+    ? value
+    : ArrayBuffer.isView(value)
+      ? Array.from(value as unknown as ArrayLike<unknown>)
+      : value && typeof (value as { [Symbol.iterator]?: () => Iterator<unknown> })[Symbol.iterator] === 'function'
+        ? Array.from(value as Iterable<unknown>)
+        : value && typeof (value as { toArray?: () => unknown[] }).toArray === 'function'
+          ? Array.from((value as { toArray: () => unknown[] }).toArray())
+          : [];
+  return raw.filter((item): item is number => typeof item === 'number' && Number.isFinite(item));
+}
+
+function buildRecreatedRow(topicKey: string, row: Record<string, unknown>): MemoryRow {
+  const migrated = buildMigratedValues(row);
+  const createdAt = parseString(row.createdAt, new Date().toISOString());
+  const updatedAt = parseString(row.updatedAt, createdAt);
+  const lastAccess = parseString(row.lastAccess, updatedAt);
+  return {
+    id: parseString(row.id),
+    topicKey: parseString(row.topicKey, topicKey),
+    content: parseString(row.content),
+    summary: migrated.summary,
+    memoryType: migrated.memoryType,
+    importance: migrated.importance,
+    tagsJson: migrated.tagsJson,
+    tagsText: migrated.tagsText,
+    peopleJson: migrated.peopleJson,
+    peopleText: migrated.peopleText,
+    status: migrated.status,
+    confidence: migrated.confidence,
+    sourceConversation: migrated.sourceConversation ?? '',
+    source: parseNullableString(row.source) ?? '',
+    createdAt,
+    updatedAt,
+    lastAccess,
+    accessCount: migrated.accessCount,
+    decay: migrated.decay,
+    version: migrated.version,
+    searchableText: migrated.searchableText,
+    embeddingModel: parseString((migrated as Record<string, unknown>).embeddingModel, ''),
+    embeddingVersion: parseString((migrated as Record<string, unknown>).embeddingVersion, ''),
+    vector: parseVector(row.vector),
+  };
+}
+
+async function rebuildTopicTable(topicKey: string, table: lancedb.Table): Promise<lancedb.Table> {
+  const rows = (await table.query().toArray()).map((row) => buildRecreatedRow(topicKey, row as Record<string, unknown>));
+  const db = await getDb();
+  const tableName = getTopicTableName(topicKey);
+  await db.dropTable(tableName);
+  return db.createTable(tableName, rows, { mode: 'create' });
+}
+
+export async function migrateTopicTableSchema(topicKey: string): Promise<{ topicKey: string; migrated: boolean; reason: string }> {
+  const table = await getTopicTable(topicKey);
+  if (!table) {
+    return { topicKey, migrated: false, reason: 'missing' };
+  }
+
   const schema = await table.schema();
-  const existingColumns = new Set(schema.fields.map((field: { name: string }) => field.name));
-  const missingFields = REQUIRED_FIELDS.filter((field) => !existingColumns.has(field.name));
+  if (schemaNeedsTopicMigration(schema)) {
+    await rebuildTopicTable(topicKey, table);
+    const rebuilt = await getTopicTable(topicKey);
+    if (!rebuilt) {
+      throw new Error(`Failed to reopen rebuilt topic '${topicKey}'`);
+    }
+    await ensureTableReady(topicKey, rebuilt, { allowMigration: true });
+    return { topicKey, migrated: true, reason: 'rebuilt' };
+  }
+
+  if (listMissingRequiredFields(schema).length > 0) {
+    await ensureTableReady(topicKey, table, { allowMigration: true });
+    return { topicKey, migrated: true, reason: 'updated' };
+  }
+
+  await ensureTableReady(topicKey, table, { allowMigration: true });
+  return { topicKey, migrated: false, reason: 'up-to-date' };
+}
+
+async function ensureTableSchema(topicKey: string, table: lancedb.Table, options: { allowMigration?: boolean } = {}): Promise<lancedb.Table> {
+  const schema = await table.schema();
+  if (schemaNeedsTopicMigration(schema)) {
+    if (!options.allowMigration) {
+      throw buildSchemaMigrationError(topicKey);
+    }
+    return rebuildTopicTable(topicKey, table);
+  }
+  const missingFields = listMissingRequiredFields(schema);
   if (missingFields.length === 0) {
-    return;
+    return table;
+  }
+
+  if (!options.allowMigration) {
+    throw buildSchemaMigrationError(topicKey);
   }
 
   await table.addColumns(missingFields);
@@ -279,6 +399,7 @@ async function ensureTableSchema(table: lancedb.Table): Promise<void> {
       values: buildMigratedValues(row),
     });
   }
+  return table;
 }
 
 async function ensureTableIndices(table: lancedb.Table): Promise<void> {
@@ -295,9 +416,10 @@ async function ensureTableIndices(table: lancedb.Table): Promise<void> {
   }
 }
 
-async function ensureTableReady(table: lancedb.Table): Promise<void> {
-  await ensureTableSchema(table);
-  await ensureTableIndices(table);
+async function ensureTableReady(topicKey: string, table: lancedb.Table, options: { allowMigration?: boolean } = {}): Promise<lancedb.Table> {
+  const readyTable = await ensureTableSchema(topicKey, table, options);
+  await ensureTableIndices(readyTable);
+  return readyTable;
 }
 
 export function toMemoryRecord(row: Record<string, unknown>): MemoryRecord {
@@ -321,6 +443,8 @@ export function toMemoryRecord(row: Record<string, unknown>): MemoryRecord {
     accessCount: normalizeAccessCount(parseNumber(row.accessCount, 0)),
     decay: normalizeDecay(parseNumber(row.decay, DEFAULT_DECAY)),
     version: normalizeVersion(parseNumber(row.version, 1)),
+    embeddingModel: parseNullableString(row.embeddingModel),
+    embeddingVersion: parseNullableString(row.embeddingVersion),
     distance: typeof distanceValue === 'number' ? distanceValue : undefined,
     hybridScore: typeof row.hybridScore === 'number' ? row.hybridScore : undefined,
     vectorRank: typeof row.vectorRank === 'number' ? row.vectorRank : undefined,

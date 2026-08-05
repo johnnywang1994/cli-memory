@@ -1,4 +1,5 @@
 import { DB_URI } from './memory-backend/config';
+import { buildQueryEmbeddingText, getActiveEmbeddingTuple, isCompatibleEmbeddingProvenance } from './memory-backend/embedding';
 import {
   dropTopicTable,
   ensureTopicTable,
@@ -6,6 +7,7 @@ import {
   getDb,
   getMemoryById,
   getReadyTopicTable,
+  migrateTopicTableSchema,
   listTopicTables,
   MEMORY_SELECT_COLUMNS,
   touchMemoryRecords,
@@ -14,8 +16,8 @@ import {
 import { mergeMemoryRecords, scorePair } from './memory-backend/merge';
 import { embed } from './memory-backend/ollama';
 import { buildReflectionCandidate } from './memory-backend/reflection';
-import { buildMemoryRow, buildMemoryUpdateValues, prepareMemoryFields } from './memory-backend/row';
-import { buildFilterClause, rerankSearchResults } from './memory-backend/search';
+import { buildMemoryEmbeddingPayload, buildMemoryRow, buildMemoryUpdateValues, prepareMemoryFields } from './memory-backend/row';
+import { buildFilterClause, buildVectorCompatibilityFilter, combineFilterClauses, rerankSearchResults } from './memory-backend/search';
 import { MEMORY_TYPE_VALUES, type MemoryRecord } from './memory-backend/types';
 export { MEMORY_TYPE_VALUES };
 import { normalizeImportance, requireTrimmed } from './memory-backend/utils';
@@ -90,10 +92,31 @@ export type ImportTopicInput = {
 };
 
 export type ExportTopicData = {
+  formatVersion: number;
   topicKey: string;
   exportedAt: string;
   memoryCount: number;
   memories: MemoryRecord[];
+};
+
+export type ReindexTopicInput = {
+  mode?: 'stale' | 'all';
+  limit?: number;
+  offset?: number;
+};
+
+export async function migrateTopicSchema(topicKey: string) {
+  return migrateTopicTableSchema(requireTopicKey(topicKey));
+}
+
+export type VectorCompatibility = {
+  activeEmbedding: {
+    embeddingModel: string;
+    embeddingVersion: string;
+  };
+  compatibleCount: number;
+  incompatibleCount: number;
+  legacyCount: number;
 };
 
 export type PruneMemoriesInput = {
@@ -143,6 +166,8 @@ export type RetrieveContextInput = {
 };
 
 export const LONG_TERM_IMPORTANCE_THRESHOLD = 7;
+export const EXPORT_FORMAT_VERSION = 2;
+const LEGACY_VECTOR_PROVENANCE_CLAUSE = "(embeddingModel IS NULL OR embeddingModel = '' OR embeddingVersion IS NULL OR embeddingVersion = '')";
 
 export const MEMORY_ROOT = DB_URI;
 
@@ -156,6 +181,36 @@ export function requireTopicKey(topicKey?: string | null) {
     throw new Error('topicKey is required. Pass --topic <topicKey>.');
   }
   return normalizedTopicKey;
+}
+
+async function buildVectorCompatibilityMetadata(
+  table: Awaited<ReturnType<typeof getReadyTopicTable>>,
+  topicKey: string,
+  activeEmbedding: { embeddingModel: string; embeddingVersion: string },
+) {
+  if (!table) {
+    return {};
+  }
+
+  const [totalCount, compatibleCount, legacyCount] = await Promise.all([
+    table.countRows(),
+    table.countRows(buildVectorCompatibilityFilter(activeEmbedding)),
+    table.countRows(LEGACY_VECTOR_PROVENANCE_CLAUSE),
+  ]);
+  const incompatibleCount = Math.max(0, totalCount - compatibleCount - legacyCount);
+  if (legacyCount === 0 && incompatibleCount === 0) {
+    return {};
+  }
+
+  return {
+    vectorCompatibility: {
+      activeEmbedding,
+      compatibleCount,
+      incompatibleCount,
+      legacyCount,
+    } satisfies VectorCompatibility,
+    reindexHint: `Run: cli-memory reindex --topic ${topicKey} --mode stale`,
+  };
 }
 
 export async function listTopics() {
@@ -221,6 +276,8 @@ export async function listMemories(topicKey: string, filter: MemoryFilter = {}) 
   const limit = filter.limit ?? 20;
   const offset = filter.offset ?? 0;
   const clause = buildFilterClause(filter);
+  const activeEmbedding = await getActiveEmbeddingTuple();
+  const compatibilityMetadata = await buildVectorCompatibilityMetadata(table, normalizedTopicKey, activeEmbedding);
   let query = table
     .query()
     .withRowId()
@@ -243,7 +300,7 @@ export async function listMemories(topicKey: string, filter: MemoryFilter = {}) 
     });
   }
 
-  return { topicKey: normalizedTopicKey, total, limit, offset, memories };
+  return { topicKey: normalizedTopicKey, total, limit, offset, ...compatibilityMetadata, memories };
 }
 
 export async function searchMemories(topicKey: string, queryText: string, filter: MemoryFilter = {}) {
@@ -265,18 +322,24 @@ export async function searchMemories(topicKey: string, queryText: string, filter
 
   const clause = buildFilterClause(filter);
   const candidateLimit = Math.min(50, Math.max((filter.limit ?? 10) * 3, filter.limit ?? 10));
+  const activeEmbedding = mode === 'fts' ? null : await getActiveEmbeddingTuple();
+  const compatibilityMetadata = activeEmbedding
+    ? await buildVectorCompatibilityMetadata(table, normalizedTopicKey, activeEmbedding)
+    : {};
+  const vectorClause = activeEmbedding ? buildVectorCompatibilityFilter(activeEmbedding) : undefined;
   const [vectorRows, ftsRows] = await Promise.all([
     mode === 'fts'
       ? Promise.resolve([] as Record<string, unknown>[])
       : (async () => {
-          const embedding = await embed(queryValue);
+          const embedding = await embed(buildQueryEmbeddingText(queryValue));
           let vectorQuery = table
             .vectorSearch(embedding)
             .column('vector')
             .limit(candidateLimit)
             .select([...MEMORY_SELECT_COLUMNS, '_distance'] as unknown as string[]);
-          if (clause) {
-            vectorQuery = vectorQuery.where(clause);
+          const combinedClause = combineFilterClauses(clause, vectorClause);
+          if (combinedClause) {
+            vectorQuery = vectorQuery.where(combinedClause);
           }
           return vectorQuery.toArray() as Promise<Record<string, unknown>[]>;
         })(),
@@ -311,6 +374,7 @@ export async function searchMemories(topicKey: string, queryText: string, filter
     vectorCandidates: vectorRows.length,
     ftsCandidates: ftsRows.length,
     total: memories.length,
+    ...compatibilityMetadata,
     memories,
   };
 }
@@ -359,7 +423,10 @@ export async function updateMemory(topicKey: string, id: string, input: MemoryUp
     decay: input.decay ?? existing.decay,
     version: input.version ?? existing.version + 1,
   });
-  const updatedRow = await buildMemoryRow(normalizedTopicKey, fields, existing.createdAt, existing.id);
+  const updatedRow = await buildMemoryRow(normalizedTopicKey, fields, {
+    createdAt: existing.createdAt,
+    id: existing.id,
+  });
   await table.update({
     where: `id = '${escapeSqlString(memoryId)}'`,
     values: buildMemoryUpdateValues(updatedRow, { lastAccess: existing.lastAccess }),
@@ -553,10 +620,19 @@ export async function captureConversationMemories(topicKey: string, conversation
 
 export async function exportTopic(topicKey: string): Promise<ExportTopicData> {
   const result = await listMemories(requireTopicKey(topicKey), { limit: 1000, offset: 0, touch: false });
-  return { topicKey: result.topicKey, exportedAt: new Date().toISOString(), memoryCount: result.total, memories: result.memories };
+  return {
+    formatVersion: EXPORT_FORMAT_VERSION,
+    topicKey: result.topicKey,
+    exportedAt: new Date().toISOString(),
+    memoryCount: result.total,
+    memories: result.memories,
+  };
 }
 
-export async function importTopic(data: ExportTopicData | { topicKey?: string; memories?: MemoryRecord[] }, input: ImportTopicInput = {}) {
+export async function importTopic(
+  data: ExportTopicData | { formatVersion?: number; topicKey?: string; memories?: MemoryRecord[] },
+  input: ImportTopicInput = {},
+) {
   const targetTopicKey = requireTopicKey(input.topicKey ?? data.topicKey ?? '');
   const importedMemories = Array.isArray(data.memories) ? data.memories : [];
 
@@ -592,7 +668,12 @@ export async function importTopic(data: ExportTopicData | { topicKey?: string; m
       decay: memory.decay,
       version: memory.version,
     });
-    const row = await buildMemoryRow(targetTopicKey, fields, memory.createdAt, input.regenerateIds ? undefined : memory.id);
+    const row = await buildMemoryRow(targetTopicKey, fields, {
+      createdAt: memory.createdAt,
+      updatedAt: memory.updatedAt,
+      lastAccess: memory.lastAccess,
+      id: input.regenerateIds ? undefined : memory.id,
+    });
     const table = await getReadyTopicTable(targetTopicKey);
     if (table) {
       await table.add([row]);
@@ -606,9 +687,64 @@ export async function importTopic(data: ExportTopicData | { topicKey?: string; m
   return {
     topicKey: targetTopicKey,
     mode: input.mode ?? 'merge',
+    formatVersion: typeof data.formatVersion === 'number' ? data.formatVersion : 1,
     importedCount: importedMemories.length,
     storedCount,
     skippedCount,
+  };
+}
+
+export async function reindexTopic(topicKey: string, input: ReindexTopicInput = {}) {
+  const normalizedTopicKey = requireTopicKey(topicKey);
+  const mode = input.mode ?? 'stale';
+  const limit = input.limit ?? 100;
+  const offset = input.offset ?? 0;
+  const table = await getReadyTopicTable(normalizedTopicKey);
+  const activeEmbedding = await getActiveEmbeddingTuple();
+  if (!table) {
+    return { topicKey: normalizedTopicKey, mode, limit, offset, total: 0, reindexed: 0, activeEmbedding };
+  }
+
+  const memories = (await table
+    .query()
+    .select(MEMORY_SELECT_COLUMNS as unknown as string[])
+    .orderBy({ columnName: 'updatedAt', ascending: false })
+    .toArray()).map((row) => toMemoryRecord(row as Record<string, unknown>));
+  const matching = mode === 'all'
+    ? memories
+    : memories.filter((memory) => !isCompatibleEmbeddingProvenance(memory, activeEmbedding));
+  const candidates = matching.slice(offset, offset + limit);
+
+  for (const memory of candidates) {
+    const fields = prepareMemoryFields({
+      content: memory.content,
+      summary: memory.summary,
+      memoryType: memory.memoryType,
+      importance: memory.importance,
+      tags: memory.tags,
+      people: memory.people,
+      status: memory.status,
+      confidence: memory.confidence,
+      sourceConversation: memory.sourceConversation,
+      source: memory.source,
+      accessCount: memory.accessCount,
+      decay: memory.decay,
+      version: memory.version,
+    });
+    await table.update({
+      where: `id = '${escapeSqlString(memory.id)}'`,
+      values: await buildMemoryEmbeddingPayload(fields),
+    });
+  }
+
+  return {
+    topicKey: normalizedTopicKey,
+    mode,
+    limit,
+    offset,
+    total: matching.length,
+    reindexed: candidates.length,
+    activeEmbedding,
   };
 }
 

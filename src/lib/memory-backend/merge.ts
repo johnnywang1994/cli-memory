@@ -74,7 +74,10 @@ export async function mergeMemoryRecords(
     version: Math.max(target.version, source.version) + 1,
   });
 
-  const updated = await buildMemoryRow(target.topicKey, mergedFields, target.createdAt, target.id);
+  const updated = await buildMemoryRow(target.topicKey, mergedFields, {
+    createdAt: target.createdAt,
+    id: target.id,
+  });
   await table.update({
     where: `id = '${escapeSqlString(target.id)}'`,
     values: buildMemoryUpdateValues(updated),

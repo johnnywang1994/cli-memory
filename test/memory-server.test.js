@@ -11,18 +11,47 @@ const record = {
   source: 'test', sourceConversation: null, createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-02T00:00:00.000Z', lastAccess: '2026-01-02T00:00:00.000Z',
   accessCount: 2, version: 3, decay: 0.01,
+  embeddingModel: 'nomic-embed-text', embeddingVersion: 'sha256:test',
 };
 
 function service(overrides = {}) {
   return {
     listTopics: async () => [{ topicKey: 'project', memoryCount: 1, updatedAt: record.updatedAt, lastMemoryAt: record.updatedAt }],
-    listMemories: async () => ({ topicKey: 'project', total: 1, limit: 50, offset: 0, memories: [record] }),
-    searchMemories: async () => ({ topicKey: 'project', query: 'ship', mode: 'hybrid', total: 1, memories: [record] }),
+    listMemories: async () => ({
+      topicKey: 'project',
+      total: 1,
+      limit: 50,
+      offset: 0,
+      vectorCompatibility: {
+        activeEmbedding: { embeddingModel: 'nomic-embed-text', embeddingVersion: 'sha256:test' },
+        compatibleCount: 1,
+        incompatibleCount: 2,
+        legacyCount: 3,
+      },
+      reindexHint: 'Run: cli-memory reindex --topic project --mode stale',
+      memories: [record],
+    }),
+    searchMemories: async () => ({
+      topicKey: 'project',
+      query: 'ship',
+      mode: 'hybrid',
+      total: 1,
+      vectorCompatibility: {
+        activeEmbedding: { embeddingModel: 'nomic-embed-text', embeddingVersion: 'sha256:test' },
+        compatibleCount: 1,
+        incompatibleCount: 2,
+        legacyCount: 3,
+      },
+      reindexHint: 'Run: cli-memory reindex --topic project --mode stale',
+      memories: [record],
+    }),
     getMemory: async (_topic, id) => id === record.id ? record : null,
     storeMemory: async () => record,
     updateMemory: async (_topic, id) => id === record.id ? record : null,
     deleteMemory: async (_topic, id) => id === record.id,
     deleteTopic: async (topic) => topic === 'project',
+    migrateTopicSchema: async (topic) => ({ topicKey: topic, migrated: true, reason: 'rebuilt' }),
+    reindexTopic: async (topic, input) => ({ topicKey: topic, mode: input?.mode ?? 'stale', total: 1, reindexed: 1, limit: 100, offset: 0, activeEmbedding: { embeddingModel: 'nomic-embed-text', embeddingVersion: 'sha256:test' } }),
     ...overrides,
   };
 }
@@ -39,12 +68,60 @@ test('management detail returns the complete DTO and API misses stay JSON', asyn
   const detail = await fetch(`${base}/api/topics/project/memories/m1`);
   assert.equal(detail.status, 200);
   const body = await detail.json();
-  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tags', 'people', 'status', 'confidence', 'source', 'sourceConversation', 'createdAt', 'updatedAt', 'lastAccess', 'accessCount', 'version', 'decay']) {
+  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tags', 'people', 'status', 'confidence', 'source', 'sourceConversation', 'createdAt', 'updatedAt', 'lastAccess', 'accessCount', 'version', 'decay', 'embeddingModel', 'embeddingVersion']) {
     assert.ok(Object.hasOwn(body.data, field), field);
   }
+  assert.ok(!Object.hasOwn(body.data, 'embeddingProfile'));
   const missing = await fetch(`${base}/api/unknown`);
   assert.equal(missing.status, 404);
   assert.match(missing.headers.get('content-type'), /json/);
+});
+
+test('search responses preserve vector compatibility metadata', async (t) => {
+  const base = await withServer(t, { service: service(), apiOnly: true });
+  const response = await fetch(`${base}/api/topics/project/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ query: 'ship' }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.data.vectorCompatibility, {
+    activeEmbedding: { embeddingModel: 'nomic-embed-text', embeddingVersion: 'sha256:test' },
+    compatibleCount: 1,
+    incompatibleCount: 2,
+    legacyCount: 3,
+  });
+  assert.equal(body.data.reindexHint, 'Run: cli-memory reindex --topic project --mode stale');
+});
+
+test('list responses preserve vector compatibility metadata', async (t) => {
+  const base = await withServer(t, { service: service(), apiOnly: true });
+  const response = await fetch(`${base}/api/topics/project/memories`);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.data.vectorCompatibility, {
+    activeEmbedding: { embeddingModel: 'nomic-embed-text', embeddingVersion: 'sha256:test' },
+    compatibleCount: 1,
+    incompatibleCount: 2,
+    legacyCount: 3,
+  });
+  assert.equal(body.data.reindexHint, 'Run: cli-memory reindex --topic project --mode stale');
+});
+
+test('maintenance endpoints expose migrate-schema and reindex actions', async (t) => {
+  const base = await withServer(t, { service: service(), apiOnly: true });
+  const migrate = await fetch(`${base}/api/topics/project/migrate-schema`, { method: 'POST' });
+  assert.equal(migrate.status, 200);
+  assert.deepEqual((await migrate.json()).data, { topicKey: 'project', migrated: true, reason: 'rebuilt' });
+
+  const reindex = await fetch(`${base}/api/topics/project/reindex`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'stale' }),
+  });
+  assert.equal(reindex.status, 200);
+  assert.equal((await reindex.json()).data.mode, 'stale');
 });
 
 test('does not grant cross-origin access', async (t) => {

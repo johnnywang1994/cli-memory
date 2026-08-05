@@ -30,8 +30,10 @@ import {
   LONG_TERM_IMPORTANCE_THRESHOLD,
   MEMORY_ROOT,
   MEMORY_TYPE_VALUES,
+  migrateTopicSchema,
   mergeMemory,
   pruneMemories,
+  reindexTopic,
   reflectTopic,
   requireTopicKey,
   retrieveContext,
@@ -56,7 +58,7 @@ type MemoryCommandOptions = {
   input?: string;
   file?: string;
   output?: string;
-  mode?: 'merge' | 'replace';
+  mode?: 'merge' | 'replace' | 'stale' | 'all';
   searchMode?: 'vector' | 'fts' | 'hybrid';
   regenerateIds?: boolean;
   allowLowImportance?: boolean;
@@ -107,6 +109,8 @@ const MEMORY_TOOL_SPECS = [
   { name: 'capture-conversation', description: 'Extract and persist memories from dialogue', input: ['topicKey', 'conversation'] },
   { name: 'export-topic', description: 'Export one topic as JSON', input: ['topicKey'] },
   { name: 'import-topic', description: 'Import topic JSON backup', input: ['topicKey', 'memories'] },
+  { name: 'migrate-topic-schema', description: 'Repair one topic table after a breaking schema change', input: ['topicKey'] },
+  { name: 'reindex-topic', description: 'Rebuild vectors for one topic under the active embedding config', input: ['topicKey'] },
   { name: 'prune-memories', description: 'Preview or delete low-value memories', input: ['topicKey'] },
 ] as const;
 
@@ -298,9 +302,40 @@ withTopicOption(
     const payload = parseJsonObject(rawInput, 'import payload');
     const result = await importTopic(payload, {
       topicKey,
-      mode: options.mode,
+      mode: options.mode as 'merge' | 'replace' | undefined,
       regenerateIds: options.regenerateIds,
       skipSimilar: options.skipSimilar,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('migrate-schema')
+    .description('repair one topic table after a breaking schema change'),
+  'topic scope to repair'
+)
+  .action(async (options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await migrateTopicSchema(topicKey);
+    printJson({ ok: true, ...result });
+  });
+
+withTopicOption(
+  program
+    .command('reindex')
+    .description('rebuild vectors for one topic under the active embedding config')
+    .option('--mode <mode>', 'reindex mode: stale or all')
+    .option('-l, --limit <number>', 'result limit', parseInteger)
+    .option('-o, --offset <number>', 'result offset', parseInteger),
+  'topic scope to reindex'
+)
+  .action(async (options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await reindexTopic(topicKey, {
+      mode: options.mode as 'stale' | 'all' | undefined,
+      limit: options.limit,
+      offset: options.offset,
     });
     printJson({ ok: true, ...result });
   });
@@ -844,6 +879,12 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
     mode: readString(p, 'mode') as 'merge' | 'replace' | undefined,
     regenerateIds: readBoolean(p, 'regenerateIds'),
     skipSimilar: readNumber(p, 'skipSimilar'),
+  }),
+  'migrate-topic-schema': async (p) => migrateTopicSchema(requireTopicKey(readString(p, 'topicKey', true))),
+  'reindex-topic': async (p) => reindexTopic(requireTopicKey(readString(p, 'topicKey', true)), {
+    mode: readString(p, 'mode') as 'stale' | 'all' | undefined,
+    limit: readNumber(p, 'limit'),
+    offset: readNumber(p, 'offset'),
   }),
   'prune-memories': async (p) => {
     const topicKey = requireTopicKey(readString(p, 'topicKey', true));

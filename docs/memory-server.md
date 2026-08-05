@@ -54,7 +54,13 @@ send `allowLowImportance: true`; omission or `false` never bypasses the policy.
 Detail/list records include `id`, `topic`, `topicKey`, `content`, `summary`,
 `memoryType`, `importance`, `tags`, `people`, `status`, `confidence`, `source`,
 `sourceConversation`, `createdAt`, `updatedAt`, `lastAccess`, `accessCount`,
-`version`, and `decay`. Legacy `text` and `metadata` fields are also present.
+`version`, `decay`, `embeddingModel`, and `embeddingVersion`. Legacy `text`
+and `metadata` fields are also present.
+
+List and search responses may also include `vectorCompatibility` and
+`reindexHint` when the topic still has legacy rows or rows embedded with a
+different model/version. If the topic table itself is on an older schema,
+requests fail with a prompt to run `cli-memory migrate-schema --topic <topic>`.
 
 ### Time-based filtering
 

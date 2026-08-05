@@ -1,4 +1,5 @@
 import { escapeSqlString, toMemoryRecord } from './db';
+import { buildCompatibilityClause, type ActiveEmbeddingTuple } from './embedding';
 import type { MemoryFilterInput, MemoryRecord } from './types';
 import {
   computeAccessWeight,
@@ -85,4 +86,13 @@ export function rerankSearchResults(vectorRows: Record<string, unknown>[], ftsRo
     })
     .sort((left, right) => (right.hybridScore ?? 0) - (left.hybridScore ?? 0))
     .slice(0, limit);
+}
+
+export function combineFilterClauses(...clauses: Array<string | undefined>): string | undefined {
+  const filtered = clauses.filter((clause): clause is string => Boolean(clause));
+  return filtered.length > 0 ? filtered.map((clause) => `(${clause})`).join(' AND ') : undefined;
+}
+
+export function buildVectorCompatibilityFilter(active: ActiveEmbeddingTuple) {
+  return buildCompatibilityClause(active);
 }

@@ -1,5 +1,5 @@
 import { FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, api, Memory, MemoryInput, setApiKey, Topic } from './api';
+import { ApiError, api, Memory, MemoryInput, MemoryListResult, MemorySearchResult, VectorCompatibility, setApiKey, Topic } from './api';
 import { MemoryForm } from './MemoryForm';
 
 export default function App() {
@@ -15,14 +15,28 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [needsKey, setNeedsKey] = useState(false);
+  const [vectorCompatibility, setVectorCompatibility] = useState<VectorCompatibility>();
+  const [reindexHint, setReindexHint] = useState('');
+  const [schemaMigrationRequired, setSchemaMigrationRequired] = useState(false);
+  const [maintenanceLoading, setMaintenanceLoading] = useState(false);
   const requestRef = useRef<{ sequence: number; controller?: AbortController }>({ sequence: 0 });
   const dialogRef = useRef<HTMLElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
 
   const handleError = useCallback((value: unknown) => {
     if (value instanceof ApiError && value.status === 401) setNeedsKey(true);
-    else setError(value instanceof Error ? value.message : String(value));
+    if (value instanceof ApiError && value.code === 'SCHEMA_MIGRATION_REQUIRED') setSchemaMigrationRequired(true);
+    else setSchemaMigrationRequired(false);
+    setError(value instanceof Error ? value.message : String(value));
   }, []);
+  const applyMemoryResult = (result: MemoryListResult | MemorySearchResult, nextOffset = 0) => {
+    setRows(result.memories);
+    setTotal(result.total);
+    setOffset(nextOffset);
+    setVectorCompatibility(result.vectorCompatibility);
+    setReindexHint(result.reindexHint ?? '');
+    setSchemaMigrationRequired(false);
+  };
   const loadTopics = useCallback(async () => {
     try {
       const next = await api.topics(); setTopics(next);
@@ -40,13 +54,13 @@ export default function App() {
     try {
       const result = await api.list(targetTopic, nextOffset, controller.signal);
       if (sequence !== requestRef.current.sequence) return;
-      setRows(result.memories); setTotal(result.total); setOffset(nextOffset);
+      applyMemoryResult(result, nextOffset);
     } catch (e) {
       if (!(e instanceof DOMException && e.name === 'AbortError') && sequence === requestRef.current.sequence) handleError(e);
     } finally { if (sequence === requestRef.current.sequence) setLoading(false); }
   }, [topic, handleError]);
   useEffect(() => { void loadTopics(); }, [loadTopics]);
-  useEffect(() => { setSelected(undefined); setQuery(''); void loadRows(0); }, [topic, loadRows]);
+  useEffect(() => { setSelected(undefined); setQuery(''); setVectorCompatibility(undefined); setReindexHint(''); setSchemaMigrationRequired(false); void loadRows(0); }, [topic, loadRows]);
   useEffect(() => () => requestRef.current.controller?.abort(), []);
 
   const closeDialog = useCallback(() => { setSelected(undefined); setFormMode(null); }, []);
@@ -79,12 +93,38 @@ export default function App() {
     try {
       const result = await api.search(targetTopic, query, controller.signal);
       if (sequence !== requestRef.current.sequence) return;
-      setRows(result.memories); setTotal(result.total); setOffset(0);
+      applyMemoryResult(result, 0);
     } catch (e) {
       if (!(e instanceof DOMException && e.name === 'AbortError') && sequence === requestRef.current.sequence) handleError(e);
     } finally { if (sequence === requestRef.current.sequence) setLoading(false); }
   };
   const clearSearch = () => { setQuery(''); void loadRows(0); };
+  const migrateSchema = async () => {
+    if (!topic) return;
+    setMaintenanceLoading(true);
+    setError('');
+    try {
+      await api.migrateSchema(topic);
+      await loadRows(0, topic);
+    } catch (e) {
+      handleError(e);
+    } finally {
+      setMaintenanceLoading(false);
+    }
+  };
+  const reindexTopic = async () => {
+    if (!topic) return;
+    setMaintenanceLoading(true);
+    setError('');
+    try {
+      await api.reindex(topic, 'stale');
+      await loadRows(0, topic);
+    } catch (e) {
+      handleError(e);
+    } finally {
+      setMaintenanceLoading(false);
+    }
+  };
   const save = async (input: MemoryInput) => {
     const targetTopic = formMode === 'create' ? (newTopic.trim() || topic) : selected?.topic;
     if (!targetTopic) throw new Error('Choose or enter a topic.');
@@ -122,6 +162,17 @@ export default function App() {
     <main>
       <header className="workspace-head"><div><span className="eyebrow">Topic</span><h2>{topic || 'No topics yet'}</h2><p>{total} {query ? 'search results' : 'memories'}{topic && ` in ${topic}`}</p></div>{topic && <button className="danger quiet" onClick={removeTopic}>Delete topic</button>}</header>
       {error && <div className="alert" role="alert">{error} <button className="quiet" onClick={() => { setError(''); void loadTopics(); }}>Retry</button></div>}
+      {topic && (schemaMigrationRequired || vectorCompatibility) && <div className="alert" role="status">
+        {schemaMigrationRequired
+          ? <>This topic needs a schema migration before it can be read safely. <button disabled={maintenanceLoading} onClick={() => void migrateSchema()}>{maintenanceLoading ? 'Migrating…' : 'Migrate schema'}</button></>
+          : <>
+              <span>
+                Vector compatibility: {vectorCompatibility?.compatibleCount ?? 0} compatible, {vectorCompatibility?.incompatibleCount ?? 0} incompatible, {vectorCompatibility?.legacyCount ?? 0} legacy.
+              </span>
+              {reindexHint && <span> {reindexHint}</span>}
+              <button disabled={maintenanceLoading} onClick={() => void reindexTopic()}>{maintenanceLoading ? 'Reindexing…' : 'Reindex stale vectors'}</button>
+            </>}
+      </div>}
       {topic && <form className="search" onSubmit={search}><label className="sr-only" htmlFor="search">Search this topic</label><input id="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={`Search ${topic} only`} /><button>Search</button>{query && <button type="button" className="quiet" onClick={clearSearch}>Clear</button>}</form>}
       <section className="records" aria-busy={loading}>
         {loading ? <p className="empty">Reading memory index…</p> : rows.length === 0 ? <div className="empty"><b>{query ? 'No matching memories' : 'This topic is empty'}</b><span>{query ? 'Try a more specific phrase or clear search.' : 'Create the first durable record.'}</span></div> : rows.map((memory) => <button className="record" key={memory.id} onClick={() => openDialog(() => setSelected(memory))}><div><span className="type">{memory.memoryType}</span><time>{formatDate(memory.updatedAt)}</time></div><h3>{memory.summary}</h3><p>{memory.content}</p><footer><span>Importance {memory.importance}</span><span>{memory.tags.slice(0, 3).join(' · ') || 'untagged'}</span></footer></button>)}

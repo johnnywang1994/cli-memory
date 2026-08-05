@@ -7,7 +7,8 @@ import * as memoryService from './memory';
 
 export type MemoryService = Pick<typeof memoryService,
   'listTopics' | 'storeMemory' | 'listMemories' | 'searchMemories' |
-  'getMemory' | 'deleteMemory' | 'deleteTopic' | 'updateMemory'>;
+  'getMemory' | 'deleteMemory' | 'deleteTopic' | 'updateMemory' |
+  'migrateTopicSchema' | 'reindexTopic'>;
 
 export type ServerOptions = {
   service?: MemoryService;
@@ -55,6 +56,8 @@ export function toMemoryDto(m: MemoryRecord) {
     accessCount: m.accessCount,
     version: m.version,
     decay: m.decay,
+    embeddingModel: m.embeddingModel,
+    embeddingVersion: m.embeddingVersion,
     metadata: {
       summary: m.summary,
       memoryType: m.memoryType,
@@ -65,6 +68,8 @@ export function toMemoryDto(m: MemoryRecord) {
       confidence: m.confidence,
       source: m.source,
       sourceConversation: m.sourceConversation,
+      embeddingModel: m.embeddingModel,
+      embeddingVersion: m.embeddingVersion,
     },
   };
 }
@@ -213,6 +218,20 @@ export function createServer(options: ServerOptions = {}) {
     });
     res.json(ok({ ...result, memories: result.memories.map(toMemoryDto) }));
   }));
+  app.post('/api/topics/:topic/migrate-schema', asyncRoute(async (req, res) => {
+    res.json(ok(await service.migrateTopicSchema(req.params.topic)));
+  }));
+  app.post('/api/topics/:topic/reindex', asyncRoute(async (req, res) => {
+    const mode = req.body?.mode;
+    if (mode !== undefined && mode !== 'stale' && mode !== 'all') invalid('mode must be stale or all');
+    const limit = req.body?.limit === undefined ? undefined : validateNumber(req.body.limit, 'limit', 1, 10000, true);
+    const offset = req.body?.offset === undefined ? undefined : validateNumber(req.body.offset, 'offset', 0, Number.MAX_SAFE_INTEGER, true);
+    res.json(ok(await service.reindexTopic(req.params.topic, {
+      mode,
+      limit,
+      offset,
+    })));
+  }));
   app.get('/api/topics/:topic/memories/:id', asyncRoute(async (req, res) => {
     const memory = await service.getMemory(req.params.topic, req.params.id, false);
     res.status(memory ? 200 : 404).json(memory ? ok(toMemoryDto(memory)) : fail('NOT_FOUND', 'Memory not found'));
@@ -318,7 +337,10 @@ export function createServer(options: ServerOptions = {}) {
     const message = error instanceof Error ? error.message : String(error);
     const status = typeof error === 'object' && error && 'status' in error ? Number((error as { status?: unknown }).status) : 0;
     const validation = status === 400 || /required|must |invalid|importance|one of|empty|finite number|unexpected token/i.test(message);
-    res.status(validation ? 400 : 500).json(fail(validation ? 'INVALID_INPUT' : 'INTERNAL_ERROR', message));
+    const schemaMigration = /requires schema migration/i.test(message);
+    res.status(validation ? 400 : schemaMigration ? 409 : 500).json(
+      fail(validation ? 'INVALID_INPUT' : schemaMigration ? 'SCHEMA_MIGRATION_REQUIRED' : 'INTERNAL_ERROR', message)
+    );
   });
   return app;
 }

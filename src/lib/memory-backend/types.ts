@@ -22,6 +22,8 @@ export type MemoryRow = {
   decay: number;
   version: number;
   searchableText: string;
+  embeddingModel: string;
+  embeddingVersion: string;
   vector: number[];
 };
 
@@ -44,6 +46,8 @@ export type MemoryRecord = {
   accessCount: number;
   decay: number;
   version: number;
+  embeddingModel: string | null;
+  embeddingVersion: string | null;
   distance?: number;
   hybridScore?: number;
   vectorRank?: number;

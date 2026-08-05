@@ -23,6 +23,39 @@ export type Memory = {
 };
 
 export type MemoryInput = Pick<Memory, 'content' | 'summary' | 'memoryType' | 'importance' | 'tags' | 'people' | 'status' | 'confidence' | 'source' | 'sourceConversation'>;
+export type VectorCompatibility = {
+  activeEmbedding: { embeddingModel: string; embeddingVersion: string };
+  compatibleCount: number;
+  incompatibleCount: number;
+  legacyCount: number;
+};
+
+export type MemoryListResult = {
+  memories: Memory[];
+  total: number;
+  limit: number;
+  offset: number;
+  vectorCompatibility?: VectorCompatibility;
+  reindexHint?: string;
+};
+
+export type MemorySearchResult = {
+  memories: Memory[];
+  total: number;
+  vectorCompatibility?: VectorCompatibility;
+  reindexHint?: string;
+};
+
+export type TopicMigrationResult = { topicKey: string; migrated: boolean; reason: string };
+export type TopicReindexResult = {
+  topicKey: string;
+  mode: 'stale' | 'all';
+  limit: number;
+  offset: number;
+  total: number;
+  reindexed: number;
+  activeEmbedding: { embeddingModel: string; embeddingVersion: string };
+};
 type Envelope<T> = { success: true; data: T } | { success: false; error: { code: string; message: string } };
 
 export class ApiError extends Error {
@@ -52,11 +85,13 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 const topicUrl = (topic: string) => `/api/topics/${encodeURIComponent(topic)}`;
 export const api = {
   topics: () => request<Topic[]>('/api/topics'),
-  list: (topic: string, offset = 0, signal?: AbortSignal) => request<{ memories: Memory[]; total: number; limit: number; offset: number }>(`${topicUrl(topic)}/memories?limit=50&offset=${offset}`, { signal }),
-  search: (topic: string, query: string, signal?: AbortSignal) => request<{ memories: Memory[]; total: number }>(`${topicUrl(topic)}/search`, { method: 'POST', body: JSON.stringify({ query, limit: 20 }), signal }),
+  list: (topic: string, offset = 0, signal?: AbortSignal) => request<MemoryListResult>(`${topicUrl(topic)}/memories?limit=50&offset=${offset}`, { signal }),
+  search: (topic: string, query: string, signal?: AbortSignal) => request<MemorySearchResult>(`${topicUrl(topic)}/search`, { method: 'POST', body: JSON.stringify({ query, limit: 20 }), signal }),
   get: (topic: string, id: string) => request<Memory>(`${topicUrl(topic)}/memories/${encodeURIComponent(id)}`),
   create: (topic: string, input: MemoryInput) => request<Memory>(`${topicUrl(topic)}/memories`, { method: 'POST', body: JSON.stringify(input) }),
   update: (topic: string, id: string, input: MemoryInput) => request<Memory>(`${topicUrl(topic)}/memories/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) }),
   deleteMemory: (topic: string, id: string) => request<null>(`${topicUrl(topic)}/memories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   deleteTopic: (topic: string) => request<null>(`${topicUrl(topic)}?confirm=${encodeURIComponent(topic)}`, { method: 'DELETE' }),
+  migrateSchema: (topic: string) => request<TopicMigrationResult>(`${topicUrl(topic)}/migrate-schema`, { method: 'POST' }),
+  reindex: (topic: string, mode: 'stale' | 'all' = 'stale') => request<TopicReindexResult>(`${topicUrl(topic)}/reindex`, { method: 'POST', body: JSON.stringify({ mode }) }),
 };

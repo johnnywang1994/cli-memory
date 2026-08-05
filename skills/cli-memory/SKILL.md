@@ -48,17 +48,25 @@ Inputs are the current query or memory candidate, the available topics, a stable
    ```
 
 5. Before answering when durable context may matter, call `search-memories`. For complex or multi-hop questions, prefer `retrieve-context` and make focused follow-up searches.
-6. For time-window queries (e.g. "what happened this week"), pass `createdAfter`, `createdBefore`, `updatedAfter`, or `updatedBefore` as ISO 8601 strings to `search-memories` or `list-memories`:
+6. If `list-memories`, `search-memories`, or another read fails with a message that the topic requires schema migration, stop normal memory operations for that topic and run:
+
+   ```bash
+   cli-memory migrate-schema --topic <topicKey>
+   ```
+
+   Retry the original memory read only after migration succeeds.
+7. For time-window queries (e.g. "what happened this week"), pass `createdAfter`, `createdBefore`, `updatedAfter`, or `updatedBefore` as ISO 8601 strings to `search-memories` or `list-memories`:
 
    ```bash
    cli-memory call search-memories '{"topicKey":"project-name","query":"","createdAfter":"2026-06-01T00:00:00Z","createdBefore":"2026-07-01T00:00:00Z"}'
    cli-memory call list-memories '{"topicKey":"health","createdAfter":"2026-06-01T00:00:00Z"}'
    ```
 
-7. Before storing, search the same `topicKey` for an existing related memory. Update or merge the canonical memory instead of creating a duplicate.
-8. Before every write, score the candidate's durability and future usefulness from 0 to 10. If `importance < 7`, skip the write and do not call `store-memory`; Skill activation alone is never permission to persist data.
-9. For qualifying writes, explicitly choose `summary`, `memoryType`, `importance`, and useful `tags`, `people`, or `confidence` when known. Valid memory types are `Preference`, `Fact`, `Relationship`, `Goal`, `Decision`, `Task`, and `Reflection`.
-10. Report only results actually returned by the command. Keep tool output separate from conclusions.
+8. Before storing, search the same `topicKey` for an existing related memory. Update or merge the canonical memory instead of creating a duplicate.
+9. Before every write, score the candidate's durability and future usefulness from 0 to 10. If `importance < 7`, skip the write and do not call `store-memory`; Skill activation alone is never permission to persist data.
+10. If `list-memories` or `search-memories` returns `vectorCompatibility` with a `reindexHint`, treat that as maintenance guidance for the topic. Continue with current results when possible, and use `reindex-topic` or `cli-memory reindex --topic <topicKey> --mode stale` when vector compatibility matters for the task.
+11. For qualifying writes, explicitly choose `summary`, `memoryType`, `importance`, and useful `tags`, `people`, or `confidence` when known. Valid memory types are `Preference`, `Fact`, `Relationship`, `Goal`, `Decision`, `Task`, and `Reflection`.
+12. Report only results actually returned by the command. Keep tool output separate from conclusions.
 
 Prefer JSON machine calls:
 
@@ -66,6 +74,8 @@ Prefer JSON machine calls:
 cli-memory call list-topics '{}'
 cli-memory call search-memories '{"topicKey":"project-name","query":"deployment decisions"}'
 cli-memory call retrieve-context '{"topicKey":"project-name","query":"constraints and prior decisions"}'
+cli-memory call migrate-topic-schema '{"topicKey":"project-name"}'
+cli-memory call reindex-topic '{"topicKey":"project-name","mode":"stale"}'
 cli-memory call store-memory '{"topicKey":"project-name","content":"The team chose rolling deployments for this service.","summary":"Use rolling deployments","memoryType":"Decision","importance":8,"tags":["deployment"]}'
 ```
 
@@ -86,6 +96,8 @@ For longer dialogue, use `extract-conversation` to produce neutral sentence-leve
 - If `cli-memory` is unavailable, tool discovery fails, or the backend cannot be reached, continue with available conversation context and clearly state that durable memory was not read or written.
 - If `topicKey` is missing or ambiguous, determine a stable scope from the request or ask for the one blocking detail; do not use an implicit global topic.
 - If listing topics fails, do not guess which existing topic to reuse. Report the failure and continue only when an explicit established `topicKey` is available and the requested operation remains safe.
+- If a topic requires schema migration, run `migrate-topic-schema` or instruct the user to run `cli-memory migrate-schema --topic <topicKey>` before retrying normal reads or writes.
+- If a topic returns `vectorCompatibility` with legacy or incompatible counts, do not treat that as a failure. Use the available results, explain the limitation if it matters, and follow the `reindexHint` when vector compatibility is required.
 - If a search returns no result, say that no relevant durable memory was found. Do not infer stored facts from absence.
 - If a write conflicts with an existing memory, preserve the existing record and use `update-memory` or `merge-memory` only after identifying the correct record.
 

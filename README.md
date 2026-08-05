@@ -53,6 +53,15 @@ Set any of these via environment variables or `.env` files (searched in order:
 | `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Embedding model name |
 | `MEMORY_API_KEY` | (none) | REST API auth key |
 
+Document embeddings always use a fixed multilingual retrieval passage format and
+query embeddings always use the matching multilingual retrieval query format.
+`embeddingVersion` is resolved automatically from the active local model.
+If a topic still contains legacy or incompatible vectors, `list`, `search`, and
+their `cli-memory call` equivalents include `vectorCompatibility` counts plus a
+`reindexHint` such as `Run: cli-memory reindex --topic health --mode stale`.
+If a topic table itself is on an older schema, commands will prompt you to run
+`cli-memory migrate-schema --topic <topic>`.
+
 ## Agent skill
 
 Give any supported agent persistent long-term memory with one command:
@@ -73,6 +82,8 @@ cli-memory tools         # discover all machine-callable operations
 cli-memory call store-memory '{"topicKey":"health","content":"Prefers warm water","importance":8}'
 cli-memory topic list
 cli-memory list --topic health --limit 10
+cli-memory migrate-schema --topic health
+cli-memory reindex --topic health --mode stale
 cli-memory reflect --topic health --save
 ```
 
@@ -89,3 +100,4 @@ curl http://127.0.0.1:3456/api/topics
 
 - [Full CLI reference](docs/README.md)
 - [REST API reference](docs/memory-server.md)
+- [Multilingual retrieval design](docs/multilingual-retrieval-design.md)

@@ -39,6 +39,16 @@ settings override user defaults. Existing shell variables always win.
 - `OLLAMA_EMBEDDING_MODEL`: defaults to `nomic-embed-text`.
 - `MEMORY_API_KEY`: when set, REST requests require `Authorization: Bearer <key>`.
 
+Embedding text formatting is fixed: documents are embedded as multilingual
+retrieval passages and queries are embedded as multilingual retrieval queries.
+`embeddingVersion` is derived automatically from the active local model.
+When `list`, `search`, or their machine-call equivalents see legacy rows
+(missing provenance) or rows from another model/version, the JSON response
+includes `vectorCompatibility` counts and a `reindexHint` like
+`Run: cli-memory reindex --topic <topic> --mode stale`.
+If a topic table itself is on an older schema or has incompatible column types,
+commands fail with a prompt to run `cli-memory migrate-schema --topic <topic>`.
+
 ## Usage
 
 ```bash
@@ -109,6 +119,8 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - `reflect --topic <topicKey> [--limit N] [--min-importance N] [--save]`
 - `export --topic <topicKey> [--output <file>]`
 - `import --topic <topicKey> [--file <file> | --stdin] [--mode merge|replace] [--regenerate-ids] [--skip-similar N]`
+- `migrate-schema --topic <topicKey>`
+- `reindex --topic <topicKey> [--mode stale|all] [--limit N] [--offset N]`
 - `prune --topic <topicKey> [--max-importance N] [--max-age-days N] [--max-access-count N] [--memory-types <csv>] [--exclude-memory-types <csv>] [--apply]`
 
 ### Agent behavior
@@ -118,10 +130,17 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - Long-term writes require `importance >= 7`; use `--allow-low-importance` only for intentional exceptions.
 - `extract` previews neutral sentence-level candidates. `capture` requires an explicit memory type and importance before writing them.
 - `export` and `import` support backup, restore, and topic migration.
+- `migrate-schema` checks a topic against the latest required schema and applies any needed table repair or additive field migration.
+- `reindex` rebuilds vectors and embedding provenance under the active model/version without changing lifecycle fields.
 - `prune` and `consolidate` are dry runs unless `--apply` is supplied.
 - Search supports `fts`, `vector`, and `hybrid`; `retrieve-context` performs anchor and follow-up retrieval.
+- `list` and `search` may return `vectorCompatibility` and `reindexHint` when a topic contains legacy or incompatible vectors.
 - `list` and `search` accept `--created-after`, `--created-before`, `--updated-after`, and `--updated-before` with ISO 8601 timestamps for time-window filtering. The same parameters are available in `call list-memories` and `call search-memories`.
 - `tools` and `call` provide discovery and JSON invocation for agent automation.
 - `store`, `update`, `extract`, `capture`, `call`, and `import` support pipe-based workflows through `--stdin` where applicable.
 
 See [memory-server.md](memory-server.md) for the REST API.
+
+## Design notes
+
+- [Multilingual retrieval design](multilingual-retrieval-design.md)
