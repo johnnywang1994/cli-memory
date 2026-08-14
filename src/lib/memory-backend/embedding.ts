@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
-import { OLLAMA_BASE_URL, OLLAMA_EMBEDDING_VERSION, OLLAMA_MODEL } from './config';
+import { OLLAMA_EMBEDDING_VERSION, OLLAMA_MODEL } from './config';
+import { ollamaClient } from './ollama';
 import { buildSearchableText, requireTrimmed } from './utils';
 
 export type EmbeddingProvenance = {
@@ -67,22 +68,16 @@ async function resolveEmbeddingVersion(): Promise<string> {
     return OLLAMA_EMBEDDING_VERSION;
   }
 
-  const showResponse = await fetch(`${OLLAMA_BASE_URL}/api/show`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: OLLAMA_MODEL }),
-  });
-
-  if (showResponse.ok) {
-    const data = await showResponse.json() as Record<string, unknown>;
+  try {
+    const data: unknown = await ollamaClient.show({ model: OLLAMA_MODEL });
     const digest = findDigest(data);
     if (digest) {
       return digest;
     }
     return hashJson(data);
+  } catch {
+    return hashJson({ model: OLLAMA_MODEL });
   }
-
-  return hashJson({ model: OLLAMA_MODEL });
 }
 
 export function buildDocumentEmbeddingText(input: EmbeddingDocumentInput): string {
