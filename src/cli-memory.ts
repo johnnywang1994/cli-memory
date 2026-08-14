@@ -43,6 +43,14 @@ import {
 } from './lib/memory';
 import { startServer } from './lib/memory-server';
 import { installSkill } from './lib/skill-installer';
+import {
+  deleteDocSource,
+  deleteDocs,
+  indexDocs,
+  listDocCollections,
+  listDocs,
+  searchDocs,
+} from './lib/docs';
 
 type MemoryCommandOptions = {
   topic?: string;
@@ -83,6 +91,7 @@ type MemoryCommandOptions = {
   createdBefore?: string;
   updatedAfter?: string;
   updatedBefore?: string;
+  replace?: boolean;
 };
 
 const program = new Command();
@@ -112,6 +121,10 @@ const MEMORY_TOOL_SPECS = [
   { name: 'migrate-topic-schema', description: 'Repair one topic table after a breaking schema change', input: ['topicKey'] },
   { name: 'reindex-topic', description: 'Rebuild vectors for one topic under the active embedding config', input: ['topicKey'] },
   { name: 'prune-memories', description: 'Preview or delete low-value memories', input: ['topicKey'] },
+  { name: 'index-docs', description: 'Index local files (txt/md/html/csv/docx) into a doc collection', input: ['topicKey', 'paths'] },
+  { name: 'search-docs', description: 'Search chunks inside a doc collection', input: ['topicKey', 'query'] },
+  { name: 'list-docs', description: 'List sources indexed in a doc collection', input: ['topicKey'] },
+  { name: 'delete-docs', description: 'Delete one doc collection and all its chunks', input: ['topicKey'] },
 ] as const;
 
 program
@@ -618,6 +631,67 @@ program
     await startServer(options);
   });
 
+const docCommand = program.command('doc').description('index and search local documents');
+
+docCommand
+  .command('index <paths...>')
+  .description('index files or directories into a doc collection')
+  .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
+  .option('--replace', 're-index sources even when unchanged')
+  .action(async (paths: string[], options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await indexDocs(topicKey, paths, { replace: options.replace });
+    printJson({ ok: true, ...result });
+  });
+
+docCommand
+  .command('search <query>')
+  .description('search chunks inside a doc collection')
+  .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
+  .option('-l, --limit <number>', 'result limit', parseInteger)
+  .option('--source <text>', 'only chunks whose source path contains this text')
+  .action(async (query: string, options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const result = await searchDocs(topicKey, query, {
+      limit: options.limit,
+      source: options.source,
+    });
+    printJson({ ok: true, ...result });
+  });
+
+docCommand
+  .command('list')
+  .description('list sources indexed in a doc collection')
+  .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
+  .action(async (options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    printJson({ ok: true, ...await listDocs(topicKey) });
+  });
+
+docCommand
+  .command('collections')
+  .description('list all doc collections')
+  .action(async () => {
+    printJson({ ok: true, collections: await listDocCollections() });
+  });
+
+docCommand
+  .command('delete <topicKey>')
+  .description('delete a doc collection and all its chunks')
+  .action(async (topicKey: string) => {
+    printJson({ ok: true, ...await deleteDocs(topicKey) });
+  });
+
+docCommand
+  .command('delete-source')
+  .description('delete one source from a doc collection')
+  .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
+  .requiredOption('-s, --source <path>', 'source path to delete')
+  .action(async (options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    printJson({ ok: true, ...await deleteDocSource(topicKey, options.source as string) });
+  });
+
 program.parseAsync(process.argv).catch((error: unknown) => {
   if (error instanceof CommanderError && error.code === 'commander.helpDisplayed') {
     return;
@@ -895,6 +969,23 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
       dryRun: readBoolean(p, 'dryRun'),
     });
   },
+  'index-docs': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    const paths = readStringArray(p, 'paths') ?? [];
+    if (paths.length === 0) {
+      throw new Error('paths must be an array of file or directory paths');
+    }
+    return indexDocs(topicKey, paths, { replace: readBoolean(p, 'replace') });
+  },
+  'search-docs': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return searchDocs(topicKey, readString(p, 'query', true) as string, {
+      limit: readNumber(p, 'limit'),
+      source: readString(p, 'source'),
+    });
+  },
+  'list-docs': async (p) => listDocs(requireTopicKey(readString(p, 'topicKey', true))),
+  'delete-docs': async (p) => deleteDocs(requireTopicKey(readString(p, 'topicKey', true))),
 };
 
 async function callMemoryTool(toolName: string, payload: Record<string, unknown>) {

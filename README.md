@@ -32,12 +32,13 @@ No cloud, no telemetry, no third party — not even for vector embeddings
 - **Hybrid search** — vector similarity + full-text search reranked by importance, recency, and access frequency
 - **Durable write gate** — only `importance >= 7` persists by default; avoids noise
 - **Memory lifecycle** — extract, capture, merge, consolidate, reflect, prune
-- **Web admin console** — browse, search, create, and edit memories from a built-in React UI
+- **Document collections** — index local files (txt/md/html/csv/docx) into topic-scoped LanceDB collections with hybrid chunk search
+- **Web admin console** — browse, search, create, and edit memories and document collections from a built-in React UI (`/` Memory Console, `/docs` Docs Console)
 - **Agent-ready** — JSON output, `cli-memory call` interface, REST API, bundled agent skill
 
 ## Requirements
 
-- **Node.js >= 18**
+- **Node.js >= 20**
 - **Ollama** running locally with an embedding model (default: `nomic-embed-text`)
 - A writable directory for LanceDB (default: `~/.config/cli-memory/memory-lancedb`)
 
@@ -49,8 +50,11 @@ Set any of these via environment variables or `.env` files (searched in order:
 | Variable | Default | Description |
 |---|---|---|
 | `MEMORY_LANCEDB_URI` | `~/.config/cli-memory/memory-lancedb` | LanceDB data directory |
+| `MEMORY_DOCS_LANCEDB_URI` | `~/.config/cli-memory/docs-lancedb` | LanceDB directory for document collections |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama server URL |
 | `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Embedding model name |
+| `MEMORY_DOCS_CHUNK_SIZE` | `1000` | Target character size of doc chunks |
+| `MEMORY_DOCS_CHUNK_OVERLAP` | `100` | Overlap characters between doc chunks |
 | `MEMORY_API_KEY` | (none) | REST API auth key |
 
 Document embeddings always use a fixed multilingual retrieval passage format and
@@ -85,6 +89,39 @@ cli-memory list --topic health --limit 10
 cli-memory migrate-schema --topic health
 cli-memory reindex --topic health --mode stale
 cli-memory reflect --topic health --save
+cli-memory doc index ./docs --topic api --replace
+cli-memory doc search "cache invalidation" --topic api --source routes
+cli-memory doc list --topic api
+cli-memory doc collections
+```
+
+## Document collections
+
+Index local files and search them with the same hybrid (vector + FTS) engine used
+for memories. Each collection is scoped by `topicKey` and stored separately from
+memories in `~/.config/cli-memory/docs-lancedb`.
+
+```bash
+cli-memory doc index ./notes.md ./guides/ --topic api        # files or directories
+cli-memory doc search "cache invalidation" --topic api        # hybrid chunk search
+cli-memory doc search "快取失效" --topic api --limit 5 --source routes
+cli-memory doc list --topic api                               # per-source chunk counts
+cli-memory doc collections                                    # all collections
+cli-memory doc delete-source --topic api --source ./notes.md  # drop one source
+cli-memory doc delete api                                     # drop the whole collection
+```
+
+Supported formats: `txt`, `md`, `html`, `csv`, `docx`. Re-indexing skips
+unchanged files via content hash; pass `--replace` to force. `.doc`/`.xlsx`
+files are skipped with a conversion hint (LibreOffice / save-as-CSV).
+
+Machine-call equivalents are available under `cli-memory call`:
+
+```bash
+cli-memory call index-docs '{"topicKey":"api","paths":["./docs"],"replace":true}'
+cli-memory call search-docs '{"topicKey":"api","query":"cache invalidation","limit":5}'
+cli-memory call list-docs '{"topicKey":"api"}'
+cli-memory call delete-docs '{"topicKey":"api"}'
 ```
 
 ## REST API
@@ -94,6 +131,7 @@ cli-memory serve                # http://127.0.0.1:3456 — web admin console + 
 cli-memory serve -p 5000        # serve on port 5000
 cli-memory serve --api-only     # REST API only, no UI
 curl http://127.0.0.1:3456/api/topics
+curl http://127.0.0.1:3456/api/docs/collections
 ```
 
 ## Docs

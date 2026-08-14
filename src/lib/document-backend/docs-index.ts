@@ -1,0 +1,165 @@
+import { randomUUID } from 'crypto';
+import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
+import { DOCS_CHUNK_OVERLAP, DOCS_CHUNK_SIZE } from '../memory-backend/config';
+import { getActiveEmbeddingTuple, MULTILINGUAL_DOCUMENT_PREFIX } from '../memory-backend/embedding';
+import { embed } from '../memory-backend/ollama';
+import { escapeSqlString, ensureDocsTable, getReadyDocsTable, type DocChunkRow } from './docs-db';
+import { loadDocumentsFromPath, type LoadedSource } from './docs-loader';
+
+export type IndexDocsResult = {
+  topicKey: string;
+  inputs: string[];
+  filesScanned: number;
+  chunksStored: number;
+  unchanged: number;
+  skipped: Array<{ source: string; reason: string }>;
+};
+
+export async function indexDocs(topicKey: string, inputs: string[], options: { replace?: boolean } = {}): Promise<IndexDocsResult> {
+  const normalizedTopicKey = requireTopicKey(topicKey);
+  const sources: LoadedSource[] = [];
+  for (const input of inputs) {
+    sources.push(...await loadDocumentsFromPath(input));
+  }
+
+  const skipped = sources
+    .filter((source) => source.skipped)
+    .map((source) => ({ source: source.source, reason: source.reason ?? 'unknown' }));
+  const valid = sources.filter((source) => !source.skipped);
+
+  if (valid.length === 0) {
+    return {
+      topicKey: normalizedTopicKey,
+      inputs,
+      filesScanned: sources.length,
+      chunksStored: 0,
+      unchanged: 0,
+      skipped,
+    };
+  }
+
+  const active = await getActiveEmbeddingTuple();
+  const seen = new Set<string>();
+  const uniqueValid = valid.filter((source) => {
+    if (seen.has(source.source)) {
+      return false;
+    }
+    seen.add(source.source);
+    return true;
+  });
+
+  const table = await getReadyDocsTable(normalizedTopicKey);
+  const existingHashes = new Map<string, string>();
+  if (table) {
+    const rows = await table.query().select(['source', 'contentHash', 'embeddingModel', 'embeddingVersion'] as string[]).toArray();
+    for (const row of rows) {
+      existingHashes.set(String(row.source), `${String(row.contentHash)}|${String(row.embeddingModel ?? '')}|${String(row.embeddingVersion ?? '')}`);
+    }
+  }
+
+  const dedupKey = (source: LoadedSource) => `${source.contentHash}|${active.embeddingModel}|${active.embeddingVersion}`;
+  const toIndex = uniqueValid.filter((source) => options.replace || existingHashes.get(source.source) !== dedupKey(source));
+  const unchanged = uniqueValid.length - toIndex.length;
+
+  if (options.replace && table) {
+    const validSources = new Set(uniqueValid.map((source) => source.source));
+    const staleSources = [...existingHashes.keys()].filter((source) => !validSources.has(source));
+    for (const staleSource of staleSources) {
+      await table.delete(`source = '${escapeSqlString(staleSource)}'`);
+    }
+  }
+
+  if (toIndex.length === 0) {
+    return {
+      topicKey: normalizedTopicKey,
+      inputs,
+      filesScanned: sources.length,
+      chunksStored: 0,
+      unchanged,
+      skipped,
+    };
+  }
+
+  const splitter = new RecursiveCharacterTextSplitter({
+    chunkSize: Math.max(DOCS_CHUNK_SIZE, DOCS_CHUNK_OVERLAP + 1),
+    chunkOverlap: DOCS_CHUNK_OVERLAP,
+    separators: ['\n\n', '\n', '.', '。', '!', '！', '?', '？', ' ', ''],
+  });
+  const now = new Date().toISOString();
+
+  let chunksStored = 0;
+  let targetTable = table;
+  for (const source of toIndex) {
+    const chunks = await splitSourceIntoChunks(source, splitter);
+    if (existingHashes.has(source.source) && targetTable) {
+      await targetTable.delete(`source = '${escapeSqlString(source.source)}'`);
+    }
+
+    const rows: DocChunkRow[] = [];
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+      const vector = await embed(`${MULTILINGUAL_DOCUMENT_PREFIX}${chunks[chunkIndex].text}`);
+      rows.push({
+        id: randomUUID(),
+        topicKey: normalizedTopicKey,
+        source: source.source,
+        chunkIndex,
+        text: chunks[chunkIndex].text,
+        metadata: JSON.stringify(chunks[chunkIndex].metadata),
+        vector,
+        embeddingModel: active.embeddingModel,
+        embeddingVersion: active.embeddingVersion,
+        contentHash: source.contentHash,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    if (rows.length > 0) {
+      if (targetTable) {
+        await targetTable.add(rows);
+      } else {
+        targetTable = await ensureDocsTable(normalizedTopicKey, rows);
+      }
+      chunksStored += rows.length;
+    }
+  }
+
+  return {
+    topicKey: normalizedTopicKey,
+    inputs,
+    filesScanned: sources.length,
+    chunksStored,
+    unchanged,
+    skipped,
+  };
+}
+
+async function splitSourceIntoChunks(source: LoadedSource, splitter: RecursiveCharacterTextSplitter): Promise<Array<{ text: string; metadata: Record<string, unknown> }>> {
+  const chunks: Array<{ text: string; metadata: Record<string, unknown> }> = [];
+  for (const document of source.documents) {
+    const metadata = { ...document.metadata };
+    if (metadata.format === 'csv') {
+      const text = document.pageContent.trim();
+      if (text) {
+        chunks.push({ text, metadata });
+      }
+      continue;
+    }
+    const parts = await splitter.splitText(document.pageContent);
+    for (const part of parts) {
+      const text = part.trim();
+      if (text) {
+        chunks.push({ text, metadata });
+      }
+    }
+  }
+  return chunks;
+}
+
+function requireTopicKey(topicKey?: string | null): string {
+  const normalizedTopicKey = topicKey?.trim();
+  if (!normalizedTopicKey) {
+    throw new Error('topicKey is required. Pass --topic <topicKey>.');
+  }
+  return normalizedTopicKey;
+}

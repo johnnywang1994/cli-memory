@@ -4,14 +4,19 @@ import path from 'path';
 import express from 'express';
 import { MEMORY_TYPE_VALUES, type MemoryRecord } from './memory-backend/types';
 import * as memoryService from './memory';
+import * as docsService from './docs';
 
 export type MemoryService = Pick<typeof memoryService,
   'listTopics' | 'storeMemory' | 'listMemories' | 'searchMemories' |
   'getMemory' | 'deleteMemory' | 'deleteTopic' | 'updateMemory' |
   'migrateTopicSchema' | 'reindexTopic'>;
 
+export type DocsService = Pick<typeof docsService,
+  'indexDocs' | 'searchDocs' | 'listDocs' | 'deleteDocs' | 'deleteDocSource' | 'listDocCollections'>;
+
 export type ServerOptions = {
   service?: MemoryService;
+  docsService?: DocsService;
   apiOnly?: boolean;
   webRoot?: string;
 };
@@ -129,6 +134,12 @@ function validateStringArray(value: unknown, name: string) {
   return value as string[];
 }
 
+function validateBoolean(value: unknown, name: string) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') invalid(`${name} must be a boolean`);
+  return value;
+}
+
 function memoryInput(body: unknown, requireContent: boolean) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) invalid('request body must be an object');
   const value = body as Record<string, unknown>;
@@ -171,6 +182,7 @@ function allowLowImportance(body: unknown) {
 
 export function createServer(options: ServerOptions = {}) {
   const service = options.service ?? memoryService;
+  const docs = options.docsService ?? docsService;
   const app = express();
   app.use(express.json());
   app.use('/api/', authMiddleware);
@@ -323,6 +335,40 @@ export function createServer(options: ServerOptions = {}) {
     }
     const deleted = await service.deleteTopic(req.params.table);
     res.status(deleted ? 200 : 404).json(deleted ? ok(null) : fail('NOT_FOUND', 'Topic not found'));
+  }));
+
+  // Docs API.
+  app.get('/api/docs/collections', asyncRoute(async (_req, res) => {
+    res.json(ok(await docs.listDocCollections()));
+  }));
+  app.get('/api/docs/:topic/sources', asyncRoute(async (req, res) => {
+    res.json(ok(await docs.listDocs(req.params.topic)));
+  }));
+  app.post('/api/docs/:topic/search', asyncRoute(async (req, res) => {
+    const query = validateString(req.body?.query, 'query', { nonempty: true });
+    if (!query) invalid('query is required');
+    const limit = req.body?.limit ?? 10;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be an integer from 1 to 100');
+    const source = validateString(req.body?.source, 'source', { nonempty: true }) ?? undefined;
+    res.json(ok(await docs.searchDocs(req.params.topic, query, { limit, source })));
+  }));
+  app.post('/api/docs/:topic/index', asyncRoute(async (req, res) => {
+    const paths = validateStringArray(req.body?.paths, 'paths');
+    if (!paths || paths.length === 0) invalid('paths must be a non-empty array of strings');
+    const replace = validateBoolean(req.body?.replace, 'replace') ?? false;
+    res.json(ok(await docs.indexDocs(req.params.topic, paths, { replace })));
+  }));
+  app.delete('/api/docs/:topic/source', asyncRoute(async (req, res) => {
+    const source = validateString(req.body?.source, 'source', { nonempty: true });
+    if (!source) invalid('source is required');
+    res.json(ok(await docs.deleteDocSource(req.params.topic, source)));
+  }));
+  app.delete('/api/docs/:topic', asyncRoute(async (req, res) => {
+    if (req.query.confirm !== req.params.topic) {
+      res.status(400).json(fail('CONFIRM_REQUIRED', 'confirm must exactly match the topic name'));
+      return;
+    }
+    res.json(ok(await docs.deleteDocs(req.params.topic)));
   }));
 
   app.use('/api', (_req, res) => res.status(404).json(fail('NOT_FOUND', 'API route not found')));

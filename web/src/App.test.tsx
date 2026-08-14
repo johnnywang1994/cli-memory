@@ -1,7 +1,10 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import App from './App';
 import type { Memory } from './api';
+
+const renderApp = (initialPath = '/') => render(<MemoryRouter initialEntries={[initialPath]}><App /></MemoryRouter>);
 
 const memory = (topic: string): Memory => ({
   id: topic, topic, topicKey: topic, content: `${topic} content`, summary: `${topic} memory`,
@@ -23,7 +26,7 @@ test('a stale topic response cannot overwrite the newly selected topic', async (
     if (url.includes('/beta/memories')) return response({ memories: [memory('beta')], total: 1, limit: 50, offset: 0 });
     throw new Error(`Unexpected request: ${url}`);
   });
-  render(<App />);
+  renderApp();
   fireEvent.click(await screen.findByRole('button', { name: /beta 1/i }));
   expect(await screen.findByText('beta memory')).toBeVisible();
   resolveFirst(new Response(JSON.stringify({ success: true, data: { memories: [memory('alpha')], total: 1, limit: 50, offset: 0 } })));
@@ -35,7 +38,7 @@ test('Escape closes a detail dialog', async () => {
   vi.spyOn(globalThis, 'fetch').mockImplementation((input) => String(input) === '/api/topics'
     ? response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }])
     : response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 }));
-  render(<App />);
+  renderApp();
   fireEvent.click(await screen.findByRole('button', { name: /alpha memory/i }));
   const dialog = screen.getByRole('dialog');
   fireEvent.keyDown(dialog, { key: 'Escape' });
@@ -49,7 +52,7 @@ test('memory delete failures close the dialog and surface an accessible error', 
     if (init?.method === 'DELETE') return Promise.resolve(new Response(JSON.stringify({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Delete failed' } }), { status: 500 }));
     return response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 });
   });
-  render(<App />);
+  renderApp();
   fireEvent.click(await screen.findByRole('button', { name: /alpha memory/i }));
   fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('Delete failed');
@@ -70,7 +73,7 @@ test('shows a reindex button when list results include vector compatibility meta
       reindexHint: 'Run: cli-memory reindex --topic alpha --mode stale',
     });
   });
-  render(<App />);
+  renderApp();
   const button = await screen.findByRole('button', { name: 'Reindex stale vectors' });
   expect(screen.getByRole('status')).toHaveTextContent('Vector compatibility: 0 compatible, 1 incompatible, 1 legacy.');
   fireEvent.click(button);
@@ -87,7 +90,7 @@ test('shows a migrate schema button when a topic read requires migration', async
     }
     throw new Error(`Unexpected request: ${url}`);
   });
-  render(<App />);
+  renderApp();
   const button = await screen.findByRole('button', { name: 'Migrate schema' });
   expect(screen.getByRole('alert')).toHaveTextContent('requires schema migration');
   fireEvent.click(button);

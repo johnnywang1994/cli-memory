@@ -63,10 +63,11 @@ cli-memory call store-memory '{"topicKey":"pokemon","content":"The favorite Pok√
 cli-memory serve
 ```
 
-`serve` starts the production API and Memory Console on one origin at
-`http://127.0.0.1:3456`. Use `serve --dev` for Vite HMR and an API proxy, or
-`serve --api-only` to omit the UI. Run `cli-memory serve --help` for host and
-port options. Set `MEMORY_API_KEY` before binding to a non-loopback interface.
+`serve` starts the production API and the web consoles on one origin at
+`http://127.0.0.1:3456` (Memory Console at `/`, Docs Console at `/docs`). Use
+`serve --dev` for Vite HMR and an API proxy, or `serve --api-only` to omit the
+UI. Run `cli-memory serve --help` for host and port options. Set
+`MEMORY_API_KEY` before binding to a non-loopback interface.
 
 All commands emit JSON except the long-running server. Every memory read or write requires an explicit topic. Long-term writes require importance 7 or higher unless explicitly overridden.
 
@@ -122,6 +123,12 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - `migrate-schema --topic <topicKey>`
 - `reindex --topic <topicKey> [--mode stale|all] [--limit N] [--offset N]`
 - `prune --topic <topicKey> [--max-importance N] [--max-age-days N] [--max-access-count N] [--memory-types <csv>] [--exclude-memory-types <csv>] [--apply]`
+- `doc index <paths...> --topic <topicKey> [--replace]`
+- `doc search <query> --topic <topicKey> [--limit N] [--source <text>]`
+- `doc list --topic <topicKey>`
+- `doc collections`
+- `doc delete-source --topic <topicKey> --source <path>`
+- `doc delete <topicKey>`
 
 ### Agent behavior
 
@@ -136,6 +143,7 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - Search supports `fts`, `vector`, and `hybrid`; `retrieve-context` performs anchor and follow-up retrieval.
 - `list` and `search` may return `vectorCompatibility` and `reindexHint` when a topic contains legacy or incompatible vectors.
 - `list` and `search` accept `--created-after`, `--created-before`, `--updated-after`, and `--updated-before` with ISO 8601 timestamps for time-window filtering. The same parameters are available in `call list-memories` and `call search-memories`.
+- `doc` commands index local files (txt/md/html/csv/docx) into topic-scoped LanceDB collections stored separately from memories. Unchanged files are skipped via content hash unless `--replace` is passed. Legacy `.doc`/`.xlsx` files are skipped with conversion hints. Machine-call equivalents: `index-docs`, `search-docs`, `list-docs`, `delete-docs`.
 - `tools` and `call` provide discovery and JSON invocation for agent automation.
 - `store`, `update`, `extract`, `capture`, `call`, and `import` support pipe-based workflows through `--stdin` where applicable.
 

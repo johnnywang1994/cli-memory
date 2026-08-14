@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { expect, test, vi } from 'vitest';
 import { MemoryForm } from './MemoryForm';
-import type { Memory } from './api';
+import type { Memory } from '../api';
 
 test('rejects low importance and does not submit an override', async () => {
   const submit = vi.fn();

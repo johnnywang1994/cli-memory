@@ -23,7 +23,7 @@ type EmbeddingDocumentInput = {
   sourceConversation?: string | null;
 };
 
-const MULTILINGUAL_DOCUMENT_PREFIX = 'passage: ';
+export const MULTILINGUAL_DOCUMENT_PREFIX = 'passage: ';
 const MULTILINGUAL_QUERY_PREFIX = 'query: ';
 
 let activeEmbeddingTuplePromise: Promise<ActiveEmbeddingTuple> | null = null;

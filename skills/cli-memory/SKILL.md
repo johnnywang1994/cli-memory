@@ -81,6 +81,19 @@ cli-memory call store-memory '{"topicKey":"project-name","content":"The team cho
 
 For longer dialogue, use `extract-conversation` to produce neutral sentence-level candidates, then classify and store qualifying candidates individually. Use `capture-conversation` only when every candidate should share the same explicit metadata.
 
+### Document collections
+
+For retrieval from local files (repo docs, manuals, exported notes) instead of memories, use the doc tools. Each collection is scoped by `topicKey` and stored separately from memories.
+
+```bash
+cli-memory call index-docs '{"topicKey":"project-name","paths":["./docs"],"replace":false}'
+cli-memory call search-docs '{"topicKey":"project-name","query":"cache invalidation","limit":5}'
+cli-memory call list-docs '{"topicKey":"project-name"}'
+cli-memory call delete-docs '{"topicKey":"project-name"}'
+```
+
+Doc content is retrieval context, not durable memory: do not copy it into `store-memory` unless a genuine durable fact, decision, or preference is extracted.
+
 ## Guardrails
 
 - Never store raw conversation transcripts, secrets, credentials, sensitive personal data, or transient details.

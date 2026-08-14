@@ -56,6 +56,31 @@ export type TopicReindexResult = {
   reindexed: number;
   activeEmbedding: { embeddingModel: string; embeddingVersion: string };
 };
+
+export type DocCollection = { topicKey: string; chunkCount: number; updatedAt: string };
+export type DocSourceSummary = { source: string; chunkCount: number; updatedAt: string };
+export type DocListResult = { topicKey: string; total: number; sources: DocSourceSummary[] };
+export type DocChunk = {
+  id: string;
+  topicKey: string;
+  source: string;
+  chunkIndex: number;
+  text: string;
+  metadata: Record<string, unknown>;
+  distance?: number;
+  hybridScore?: number;
+  vectorRank?: number;
+  ftsRank?: number;
+};
+export type DocSearchResult = { topicKey: string; query: string; total: number; chunks: DocChunk[] };
+export type DocIndexResult = {
+  topicKey: string;
+  inputs: string[];
+  filesScanned: number;
+  chunksStored: number;
+  unchanged: number;
+  skipped: Array<{ source: string; reason: string }>;
+};
 type Envelope<T> = { success: true; data: T } | { success: false; error: { code: string; message: string } };
 
 export class ApiError extends Error {
@@ -94,4 +119,10 @@ export const api = {
   deleteTopic: (topic: string) => request<null>(`${topicUrl(topic)}?confirm=${encodeURIComponent(topic)}`, { method: 'DELETE' }),
   migrateSchema: (topic: string) => request<TopicMigrationResult>(`${topicUrl(topic)}/migrate-schema`, { method: 'POST' }),
   reindex: (topic: string, mode: 'stale' | 'all' = 'stale') => request<TopicReindexResult>(`${topicUrl(topic)}/reindex`, { method: 'POST', body: JSON.stringify({ mode }) }),
+  docCollections: () => request<DocCollection[]>('/api/docs/collections'),
+  docSources: (topic: string, signal?: AbortSignal) => request<DocListResult>(`/api/docs/${encodeURIComponent(topic)}/sources`, { signal }),
+  docSearch: (topic: string, query: string, signal?: AbortSignal) => request<DocSearchResult>(`/api/docs/${encodeURIComponent(topic)}/search`, { method: 'POST', body: JSON.stringify({ query, limit: 20 }), signal }),
+  docIndex: (topic: string, paths: string[], replace: boolean) => request<DocIndexResult>(`/api/docs/${encodeURIComponent(topic)}/index`, { method: 'POST', body: JSON.stringify({ paths, replace }) }),
+  docDeleteSource: (topic: string, source: string) => request<{ topicKey: string; source: string; deleted: boolean }>(`/api/docs/${encodeURIComponent(topic)}/source`, { method: 'DELETE', body: JSON.stringify({ source }) }),
+  docDeleteCollection: (topic: string) => request<{ topicKey: string; deleted: boolean }>(`/api/docs/${encodeURIComponent(topic)}?confirm=${encodeURIComponent(topic)}`, { method: 'DELETE' }),
 };

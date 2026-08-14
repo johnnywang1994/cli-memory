@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
-import type { Memory, MemoryInput } from './api';
+import type { Memory, MemoryInput } from '../api';
 
 const TYPES = ['Preference', 'Fact', 'Relationship', 'Goal', 'Decision', 'Task', 'Reflection'];
 const defaults: MemoryInput = { content: '', summary: '', memoryType: 'Fact', importance: 8, tags: [], people: [], status: 'active', confidence: 0.8, source: '', sourceConversation: '' };

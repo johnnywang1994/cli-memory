@@ -14,6 +14,14 @@ aside header { display:flex; gap:.75rem; align-items:center; margin-bottom: 2rem
 .mark { width: 36px; height: 36px; display:grid; place-items:center; background:var(--accent); font:800 1.2rem Georgia,serif; }
 aside h1 { font: 600 1.15rem Georgia,serif; margin:.1rem 0; } aside .eyebrow { color:#9ca8b1; }
 .new { background:var(--accent); border-color:var(--accent); text-align:left; }
+.view-switch { width:100%; text-align:left; margin-bottom:.75rem; background:#25313c; border-color:#394651; color:#e6ebef; }
+.index-form { padding-top:1.1rem; margin-top:1.1rem; }
+.index-form label { display:block; font-weight:700; margin-bottom:.45rem; }
+.index-row { display:flex; gap:.5rem; align-items:flex-end; }
+.index-row textarea { flex:1; min-width:0; resize:vertical; }
+.index-row .replace { font-weight:400; display:flex; align-items:center; gap:.35rem; margin:0; white-space:nowrap; }
+.index-row .replace input { width:auto; }
+.indexed { color:var(--muted); margin:.6rem 0 0; font-size:.85rem; }
 nav { margin-top:2rem; overflow:auto; } .nav-label { display:block; color:#9ca8b1; margin-bottom:.6rem; }
 nav button { width:100%; display:flex; justify-content:space-between; border:0; border-left:3px solid transparent; background:transparent; text-align:left; padding:.65rem .7rem; }
 nav button.active { background:#25313c; border-left-color:var(--accent); } nav b { color:#9ca8b1; }

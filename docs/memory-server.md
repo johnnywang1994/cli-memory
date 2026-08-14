@@ -84,6 +84,30 @@ POST /api/topics/health/search
 {"query":"diet","createdAfter":"2026-06-01T00:00:00Z","updatedBefore":"2026-07-01T00:00:00Z"}
 ```
 
+## Docs API
+
+Document collections are managed separately from memories under `/api/docs`. Each
+collection is scoped by `topicKey` and stored in `~/.config/cli-memory/docs-lancedb`.
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/api/docs/collections` | All collections with chunk counts |
+| GET | `/api/docs/:topic/sources` | Sources in a collection with chunk counts |
+| POST | `/api/docs/:topic/search` | Hybrid chunk search (`query`, optional `limit` 1–100, optional `source`) |
+| POST | `/api/docs/:topic/index` | Index files/directories (`paths` array, optional `replace`) |
+| DELETE | `/api/docs/:topic/source` | Delete one source (`source` body field) |
+| DELETE | `/api/docs/:topic?confirm=:topic` | Delete the whole collection |
+
+```bash
+curl -X POST http://127.0.0.1:3456/api/docs/api/index \
+  -H 'content-type: application/json' \
+  -d '{"paths":["./docs"],"replace":true}'
+
+curl -X POST http://127.0.0.1:3456/api/docs/api/search \
+  -H 'content-type: application/json' \
+  -d '{"query":"cache invalidation","limit":5}'
+```
+
 ## Compatible routes
 
 Existing integrations may continue to use:
@@ -104,7 +128,23 @@ the same importance policy unless the top-level request explicitly includes
 ## Development
 
 Server TypeScript remains CommonJS (`tsconfig.json`). The Vite application is
-isolated under `web/` with its own ESM TypeScript config. Useful commands:
+isolated under `web/` with its own ESM TypeScript config. Page routes are
+file-based via `vite-plugin-pages`:
+
+```text
+web/src/
+├── api.ts                    # REST client + types
+├── App.tsx                   # router outlet (useRoutes)
+├── main.tsx                  # BrowserRouter entry
+├── components/               # shared UI: KeyScreen, MemoryForm
+├── pages/                    # file-based routes
+│   ├── index.tsx             # /      — Memory Console
+│   └── docs.tsx              # /docs  — Docs Console
+└── styles/
+    └── styles.css
+```
+
+Useful commands:
 
 ```bash
 npm run build

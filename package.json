@@ -1,6 +1,6 @@
 {
   "name": "cli-memory",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Local-first, private long-term memory for AI agents. Everything runs on your machine — data never leaves your disk. Backed by LanceDB and Ollama embeddings",
   "bin": {
     "cli-memory": "./bin/cli-memory.js"
@@ -44,19 +44,26 @@
     "ai"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "dependencies": {
     "@lancedb/lancedb": "0.31.0",
+    "@langchain/core": "1.2.7",
+    "@langchain/textsplitters": "1.0.1",
     "@vitejs/plugin-react": "5.0.0",
     "apache-arrow": "18.1.0",
+    "cheerio": "1.2.0",
     "commander": "11.1.0",
+    "csv-parse": "7.0.2",
     "dotenv": "17.4.2",
     "express": "4.22.2",
+    "mammoth": "1.12.1",
     "ollama": "0.6.3",
     "react": "19.2.8",
     "react-dom": "19.2.8",
-    "vite": "7.3.6"
+    "react-router-dom": "7.18.2",
+    "vite": "7.3.6",
+    "vite-plugin-pages": "0.33.3"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.1",

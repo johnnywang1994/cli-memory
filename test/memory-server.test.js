@@ -56,6 +56,34 @@ function service(overrides = {}) {
   };
 }
 
+function docsService(overrides = {}) {
+  return {
+    listDocCollections: async () => [{ topicKey: 'project', chunkCount: 10, updatedAt: record.updatedAt }],
+    listDocs: async (topic) => ({
+      topicKey: topic,
+      total: 10,
+      sources: [{ source: '/notes.md', chunkCount: 10, updatedAt: record.updatedAt }],
+    }),
+    searchDocs: async (topic, query, options) => ({
+      topicKey: topic,
+      query,
+      total: 1,
+      chunks: [{ id: 'c1', topicKey: topic, source: '/notes.md', chunkIndex: 0, text: 'cache invalidation', metadata: {}, distance: 0.5, hybridScore: 0.02, vectorRank: 1, ftsRank: 1 }],
+    }),
+    indexDocs: async (topic, paths, options) => ({
+      topicKey: topic,
+      inputs: paths,
+      filesScanned: 2,
+      chunksStored: 10,
+      unchanged: 0,
+      skipped: [],
+    }),
+    deleteDocs: async (topic) => ({ topicKey: topic, deleted: topic === 'project' }),
+    deleteDocSource: async (topic, source) => ({ topicKey: topic, source, deleted: topic === 'project' && source === '/notes.md' }),
+    ...overrides,
+  };
+}
+
 async function withServer(t, options) {
   const server = createServer(options).listen(0, '127.0.0.1');
   await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
@@ -181,6 +209,84 @@ test('topic deletion requires the exact topic and missing deletes are 404', asyn
   const base = await withServer(t, { service: service(), apiOnly: true });
   assert.equal((await fetch(`${base}/api/topics/project?confirm=true`, { method: 'DELETE' })).status, 400);
   assert.equal((await fetch(`${base}/api/topics/missing?confirm=missing`, { method: 'DELETE' })).status, 404);
+});
+
+test('docs endpoints expose collections, sources, search, index and delete', async (t) => {
+  const base = await withServer(t, { service: service(), docsService: docsService(), apiOnly: true });
+
+  const collections = await fetch(`${base}/api/docs/collections`);
+  assert.equal(collections.status, 200);
+  assert.deepEqual((await collections.json()).data, [{ topicKey: 'project', chunkCount: 10, updatedAt: record.updatedAt }]);
+
+  const sources = await fetch(`${base}/api/docs/project/sources`);
+  assert.equal(sources.status, 200);
+  assert.equal((await sources.json()).data.total, 10);
+
+  const search = await fetch(`${base}/api/docs/project/search`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'cache', limit: 5 }),
+  });
+  assert.equal(search.status, 200);
+  const searchBody = await search.json();
+  assert.equal(searchBody.data.total, 1);
+  assert.equal(searchBody.data.chunks[0].source, '/notes.md');
+
+  const index = await fetch(`${base}/api/docs/project/index`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paths: ['/docs'], replace: true }),
+  });
+  assert.equal(index.status, 200);
+  const indexBody = await index.json();
+  assert.equal(indexBody.data.chunksStored, 10);
+  assert.deepEqual(indexBody.data.inputs, ['/docs']);
+
+  const missingConfirm = await fetch(`${base}/api/docs/project?confirm=nope`, { method: 'DELETE' });
+  assert.equal(missingConfirm.status, 400);
+
+  const deleted = await fetch(`${base}/api/docs/project?confirm=project`, { method: 'DELETE' });
+  assert.equal(deleted.status, 200);
+  assert.deepEqual((await deleted.json()).data, { topicKey: 'project', deleted: true });
+
+  const deletedSource = await fetch(`${base}/api/docs/project/source`, {
+    method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: '/notes.md' }),
+  });
+  assert.equal(deletedSource.status, 200);
+  assert.deepEqual((await deletedSource.json()).data, { topicKey: 'project', source: '/notes.md', deleted: true });
+});
+
+test('docs endpoints validate inputs before calling the service', async (t) => {
+  let indexCalls = 0;
+  let searchCalls = 0;
+  const base = await withServer(t, {
+    service: service(),
+    docsService: docsService({
+      indexDocs: async () => { indexCalls += 1; return { topicKey: 'p', inputs: [], filesScanned: 0, chunksStored: 0, unchanged: 0, skipped: [] }; },
+      searchDocs: async () => { searchCalls += 1; return { topicKey: 'p', query: 'q', total: 0, chunks: [] }; },
+    }),
+    apiOnly: true,
+  });
+
+  const indexEmpty = await fetch(`${base}/api/docs/project/index`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paths: [] }),
+  });
+  assert.equal(indexEmpty.status, 400);
+  assert.equal((await indexEmpty.json()).error.code, 'INVALID_INPUT');
+
+  const indexBadPaths = await fetch(`${base}/api/docs/project/index`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paths: ['/a', 3], replace: 'yes' }),
+  });
+  assert.equal(indexBadPaths.status, 400);
+
+  const searchBadQuery = await fetch(`${base}/api/docs/project/search`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: '' }),
+  });
+  assert.equal(searchBadQuery.status, 400);
+
+  const searchBadLimit = await fetch(`${base}/api/docs/project/search`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'x', limit: 500 }),
+  });
+  assert.equal(searchBadLimit.status, 400);
+
+  assert.equal(indexCalls, 0);
+  assert.equal(searchCalls, 0);
 });
 
 test('SPA fallback serves non-API paths', async (t) => {
