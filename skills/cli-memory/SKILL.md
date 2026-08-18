@@ -83,10 +83,10 @@ For longer dialogue, use `extract-conversation` to produce neutral sentence-leve
 
 ### Document collections
 
-For retrieval from local files (repo docs, manuals, exported notes) instead of memories, use the doc tools. Each collection is scoped by `topicKey` and stored separately from memories.
+For retrieval from local files or HTTP(S) URLs instead of memories, use the doc tools. Each collection is scoped by `topicKey` and stored separately from memories.
 
 ```bash
-cli-memory call index-docs '{"topicKey":"project-name","paths":["./docs"],"replace":false}'
+cli-memory call index-docs '{"topicKey":"project-name","paths":["./docs","https://example.com/guide"],"replace":false}'
 cli-memory call search-docs '{"topicKey":"project-name","query":"cache invalidation","limit":5}'
 cli-memory call list-docs '{"topicKey":"project-name"}'
 cli-memory call delete-docs '{"topicKey":"project-name"}'

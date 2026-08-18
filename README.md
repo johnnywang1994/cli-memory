@@ -32,7 +32,7 @@ No cloud, no telemetry, no third party — not even for vector embeddings
 - **Hybrid search** — vector similarity + full-text search reranked by importance, recency, and access frequency
 - **Durable write gate** — only `importance >= 7` persists by default; avoids noise
 - **Memory lifecycle** — extract, capture, merge, consolidate, reflect, prune
-- **Document collections** — index local files (txt/md/html/csv/docx) into topic-scoped LanceDB collections with hybrid chunk search
+- **Document collections** — index local files (txt/md/html/csv/docx) and web URLs into topic-scoped LanceDB collections with hybrid chunk search
 - **Web admin console** — browse, search, create, and edit memories and document collections from a built-in React UI (`/` Memory Console, `/docs` Docs Console)
 - **Agent-ready** — JSON output, `cli-memory call` interface, REST API, bundled agent skill
 
@@ -55,6 +55,8 @@ Set any of these via environment variables or `.env` files (searched in order:
 | `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Embedding model name |
 | `MEMORY_DOCS_CHUNK_SIZE` | `1000` | Target character size of doc chunks |
 | `MEMORY_DOCS_CHUNK_OVERLAP` | `100` | Overlap characters between doc chunks |
+| `CLI_MEMORY_BROWSER_PATH` | (auto-detected) | System Chrome/Edge/Chromium/Brave executable used only when a URL needs JavaScript rendering |
+| `CLI_MEMORY_MAX_WEB_BYTES` | `5000000` | Maximum fetched or rendered HTML size accepted for one web document |
 | `MEMORY_API_KEY` | (none) | REST API auth key |
 
 Document embeddings always use a fixed multilingual retrieval passage format and
@@ -103,6 +105,7 @@ memories in `~/.config/cli-memory/docs-lancedb`.
 
 ```bash
 cli-memory doc index ./notes.md ./guides/ --topic api        # files or directories
+cli-memory doc index https://example.com/guide --topic api   # static or JavaScript-rendered URL
 cli-memory doc search "cache invalidation" --topic api        # hybrid chunk search
 cli-memory doc search "快取失效" --topic api --limit 5 --source routes
 cli-memory doc list --topic api                               # per-source chunk counts
@@ -111,14 +114,16 @@ cli-memory doc delete-source --topic api --source ./notes.md  # drop one source
 cli-memory doc delete api                                     # drop the whole collection
 ```
 
-Supported formats: `txt`, `md`, `html`, `csv`, `docx`. Re-indexing skips
-unchanged files via content hash; pass `--replace` to force. `.doc`/`.xlsx`
-files are skipped with a conversion hint (LibreOffice / save-as-CSV).
+Supported local formats: `txt`, `md`, `html`, `csv`, `docx`. HTTP(S) URLs are
+fetched directly; pages with an empty SPA shell fall back to an installed
+Chrome, Edge, Chromium, or Brave browser without downloading one. Re-indexing
+skips unchanged extracted content via content hash; pass `--replace` to force.
+`.doc`/`.xlsx` files are skipped with a conversion hint (LibreOffice / save-as-CSV).
 
 Machine-call equivalents are available under `cli-memory call`:
 
 ```bash
-cli-memory call index-docs '{"topicKey":"api","paths":["./docs"],"replace":true}'
+cli-memory call index-docs '{"topicKey":"api","paths":["./docs","https://example.com/guide"],"replace":true}'
 cli-memory call search-docs '{"topicKey":"api","query":"cache invalidation","limit":5}'
 cli-memory call list-docs '{"topicKey":"api"}'
 cli-memory call delete-docs '{"topicKey":"api"}'

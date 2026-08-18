@@ -39,6 +39,7 @@ function withFetchStub(resolver) {
     return {
       ok: result.ok,
       status: result.status ?? (result.ok ? 200 : 500),
+      headers: { get(name) { return result.headers?.[String(name).toLowerCase()] ?? null; } },
       async json() { return result.json ?? {}; },
       async text() { return result.text ?? JSON.stringify(result.json ?? {}); },
     };
@@ -152,6 +153,356 @@ test('re-indexing unchanged sources is deduplicated by content hash and replace 
     assert.equal(forced.unchanged, 0);
   } finally {
     restoreFetch();
+  }
+});
+
+test('indexes a static HTML URL without launching a browser and preserves URL provenance', async () => {
+  const url = 'https://example.test/guide';
+  const restoreFetch = withFetchStub(async (requestUrl, options) => {
+    if (requestUrl === url) {
+      return {
+        ok: true,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        text: '<html><head><title>Cache Guide</title></head><body><main>How to invalidate the cache safely after every configuration deployment in the API service.</main></body></html>',
+      };
+    }
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { docs } = loadDocsModules();
+    const result = await docs.indexDocs('web', [url]);
+    assert.ok(result.chunksStored > 0);
+    assert.deepEqual(result.skipped, []);
+
+    const searched = await docs.searchDocs('web', 'cache invalidation', { limit: 10 });
+    const chunk = searched.chunks.find((item) => item.source === url);
+    assert.ok(chunk, 'expected indexed chunks to retain the original URL source');
+    assert.equal(chunk.metadata.url, url);
+    assert.equal(chunk.metadata.title, 'Cache Guide');
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('URL fetch errors are returned as skipped sources without failing the batch', async () => {
+  const url = 'https://example.test/missing';
+  const restoreFetch = withFetchStub(async (requestUrl) => {
+    assert.equal(requestUrl, url);
+    return { ok: false, status: 404, headers: { 'content-type': 'text/html' }, text: 'not found' };
+  });
+  try {
+    const { docs } = loadDocsModules();
+    const result = await docs.indexDocs('web-errors', [url]);
+    assert.equal(result.chunksStored, 0);
+    assert.deepEqual(result.skipped, [{ source: url, reason: 'fetch failed: HTTP 404' }]);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('URL browser fallback errors are actionable skipped sources', async () => {
+  clearBackendModules();
+  const { createUrlLoadSession } = require('../bin/lib/document-backend/docs-loader');
+  const session = createUrlLoadSession({
+    async fetchImpl() {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get() { return 'text/html'; } },
+        async text() { return '<html><body><div id="root"></div><script src="app.js"></script></body></html>'; },
+      };
+    },
+    async launchBrowser() { throw new Error('set CLI_MEMORY_BROWSER_PATH to an installed browser'); },
+  });
+
+  const result = await session.load('https://example.test/app');
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /browser rendering failed/);
+  assert.match(result.reason, /CLI_MEMORY_BROWSER_PATH/);
+  await session.close();
+});
+
+test('URL indexing deduplicates stable extracted content and replaces changed content', async () => {
+  const url = 'https://example.test/changing-guide';
+  let version = 'How to invalidate the cache safely after configuration changes in the API service.';
+  const restoreFetch = withFetchStub(async (requestUrl, options) => {
+    if (requestUrl === url) {
+      return {
+        ok: true,
+        headers: { 'content-type': 'text/html' },
+        text: `<html><body><article>${version}</article></body></html>`,
+      };
+    }
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { docs } = loadDocsModules();
+    const first = await docs.indexDocs('web-change', [url]);
+    assert.ok(first.chunksStored > 0);
+
+    const unchanged = await docs.indexDocs('web-change', [url]);
+    assert.equal(unchanged.chunksStored, 0);
+    assert.equal(unchanged.unchanged, 1);
+
+    version = 'How to invalidate the cache safely after configuration changes in the API service. This revised guide adds rollback checks.';
+    const changed = await docs.indexDocs('web-change', [url]);
+    assert.ok(changed.chunksStored > 0);
+    assert.equal(changed.unchanged, 0);
+
+    const listed = await docs.listDocs('web-change');
+    assert.equal(listed.sources.length, 1);
+    assert.equal(listed.sources[0].source, url);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('replace preserves an existing URL when refreshing that source fails', async () => {
+  const existingUrl = 'https://example.test/existing';
+  const newUrl = 'https://example.test/new';
+  let failExisting = false;
+  const restoreFetch = withFetchStub(async (requestUrl, options) => {
+    if (requestUrl === existingUrl) {
+      return failExisting
+        ? { ok: false, status: 503, headers: { 'content-type': 'text/html' } }
+        : { ok: true, headers: { 'content-type': 'text/html' }, text: '<html><body>Existing documentation content remains available during a failed refresh.</body></html>' };
+    }
+    if (requestUrl === newUrl) {
+      return { ok: true, headers: { 'content-type': 'text/html' }, text: '<html><body>New documentation content makes this a mixed successful replacement batch.</body></html>' };
+    }
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { docs } = loadDocsModules();
+    await docs.indexDocs('web-replace-failure', [existingUrl]);
+    failExisting = true;
+
+    const result = await docs.indexDocs('web-replace-failure', [existingUrl, newUrl], { replace: true });
+    assert.equal(result.skipped.length, 1);
+    const listed = await docs.listDocs('web-replace-failure');
+    assert.deepEqual(listed.sources.map((source) => source.source), [existingUrl, newUrl]);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('replace preserves existing directory children when rescanning that directory fails', async () => {
+  const restoreFetch = withFetchStub(async (requestUrl, options) => {
+    if (requestUrl === 'https://example.test/new-after-directory-failure') {
+      return { ok: true, headers: { 'content-type': 'text/html' }, text: '<html><body>New web documentation keeps this replacement batch otherwise valid.</body></html>' };
+    }
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { docs } = loadDocsModules();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-docs-failed-dir-'));
+    writeFixtureFile(dir, 'existing.txt', 'Existing directory documentation must survive a failed refresh.');
+    const relativeDir = path.relative(process.cwd(), dir);
+    const childSource = path.join(relativeDir, 'existing.txt');
+    await docs.indexDocs('failed-directory-refresh', [relativeDir]);
+    fs.rmSync(dir, { recursive: true });
+
+    const result = await docs.indexDocs('failed-directory-refresh', [relativeDir, 'https://example.test/new-after-directory-failure'], { replace: true });
+    assert.equal(result.skipped.length, 1);
+    const listed = await docs.listDocs('failed-directory-refresh');
+    assert.ok(listed.sources.some((source) => source.source === childSource));
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('replace preserves current-directory children when an equivalent path fails to scan', async () => {
+  const originalCwd = process.cwd();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-docs-failed-cwd-'));
+  const restoreFetch = withFetchStub(async (requestUrl, options) => {
+    if (requestUrl === 'https://example.test/new-after-cwd-failure') {
+      return { ok: true, headers: { 'content-type': 'text/html' }, text: '<html><body>Another valid source keeps the mixed replacement batch active.</body></html>' };
+    }
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    process.chdir(dir);
+    writeFixtureFile(dir, 'existing.txt', 'Current directory documentation must survive a failed equivalent path refresh.');
+    const { docs } = loadDocsModules();
+    await docs.indexDocs('failed-cwd-refresh', ['.']);
+
+    const result = await docs.indexDocs('failed-cwd-refresh', [`missing${path.sep}..`, 'https://example.test/new-after-cwd-failure'], { replace: true });
+    assert.equal(result.skipped.length, 1);
+    const listed = await docs.listDocs('failed-cwd-refresh');
+    assert.ok(listed.sources.some((source) => source.source === 'existing.txt'));
+  } finally {
+    process.chdir(originalCwd);
+    fs.rmSync(dir, { recursive: true, force: true });
+    restoreFetch();
+  }
+});
+
+test('URL loader falls back only for insufficient HTML and shares one browser across rendered URLs', async () => {
+  clearBackendModules();
+  const { createUrlLoadSession, isInsufficientHtml } = require('../bin/lib/document-backend/docs-loader');
+  assert.equal(isInsufficientHtml('<html><body><div id="root"></div><script src="app.js"></script></body></html>'), true);
+  assert.equal(isInsufficientHtml('<html><body><nav>This navigation contains plenty of boilerplate words but no useful article content.</nav><div id="root"></div></body></html>'), true);
+  assert.equal(isInsufficientHtml('<html><body><div id="root">Loading docs</div><script src="app.js"></script></body></html>'), true);
+  assert.equal(isInsufficientHtml('<html><body><main id="root">Loading docs</main><script src="app.js"></script></body></html>'), true);
+  assert.equal(isInsufficientHtml('<html><body><div id="app">Initializing application</div><script type="module">start()</script></body></html>'), true);
+  assert.equal(isInsufficientHtml('<html><body><div id="root">Tiny useful note</div></body></html>'), false);
+  assert.equal(isInsufficientHtml('<html><body><p>Loading data correctly is useful documentation.</p></body></html>'), false);
+  assert.equal(isInsufficientHtml('<html><body><div id="root"></div><article>Useful content beside an unrelated empty application widget.</article></body></html>'), false);
+  assert.equal(isInsufficientHtml('<html><body><p>Short useful note.</p></body></html>'), false);
+  assert.equal(isInsufficientHtml('<html><body><article>This complete static page contains enough useful documentation text to index directly without browser rendering.</article></body></html>'), false);
+
+  let launches = 0;
+  let contexts = 0;
+  let contextCloses = 0;
+  let browserCloses = 0;
+  let contentChecks = 0;
+  const browser = {
+    async newContext() {
+      contexts += 1;
+      return {
+        async newPage() {
+          return {
+            async goto() {},
+            async waitForTimeout() {},
+            async content() {
+              contentChecks += 1;
+              return contentChecks <= 2
+                ? '<html><body><div id="root">Loading</div></body></html>'
+                : '<html><head><title>Rendered</title></head><body><div id="root">Rendered documentation content is now stable and long enough for useful indexing.</div></body></html>';
+            },
+          };
+        },
+        async close() { contextCloses += 1; },
+      };
+    },
+    async close() { browserCloses += 1; },
+  };
+  const fetchImpl = async (url) => ({
+    ok: true,
+    status: 200,
+    headers: { get() { return 'text/html'; } },
+    async text() {
+      return String(url).includes('static')
+        ? '<html><body>This static documentation response has enough useful content and must not launch a browser process.</body></html>'
+        : '<html><body><div id="root"></div><script src="app.js"></script></body></html>';
+    },
+  });
+  const session = createUrlLoadSession({
+    fetchImpl,
+    async launchBrowser() { launches += 1; return browser; },
+  });
+
+  const staticResult = await session.load('https://example.test/static');
+  assert.equal(staticResult.skipped, false);
+  assert.equal(launches, 0, 'static HTML must not launch a browser');
+
+  const firstDynamic = await session.load('https://example.test/app-one');
+  const secondDynamic = await session.load('https://example.test/app-two');
+  assert.equal(firstDynamic.skipped, false);
+  assert.equal(secondDynamic.skipped, false);
+  assert.equal(launches, 1, 'dynamic URLs should share one browser process');
+  assert.equal(contexts, 2, 'each dynamic URL should use an isolated context');
+  assert.equal(contextCloses, 2);
+  assert.ok(contentChecks >= 6, 'rendering should not settle while the page only contains loading text');
+
+  await session.close();
+  assert.equal(browserCloses, 1);
+});
+
+test('URL loader rejects oversized responses before browser fallback', async () => {
+  clearBackendModules();
+  const previousLimit = process.env.CLI_MEMORY_MAX_WEB_BYTES;
+  process.env.CLI_MEMORY_MAX_WEB_BYTES = '32';
+  const { createUrlLoadSession } = require('../bin/lib/document-backend/docs-loader');
+  let launches = 0;
+  const session = createUrlLoadSession({
+    async fetchImpl() {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get(name) { return name === 'content-length' ? '100' : 'text/html'; } },
+        async text() { return '<html><body>This response is too large.</body></html>'; },
+      };
+    },
+    async launchBrowser() { launches += 1; throw new Error('must not launch'); },
+  });
+  try {
+    const result = await session.load('https://example.test/oversized');
+    assert.equal(result.skipped, true);
+    assert.match(result.reason, /32-byte web document limit/);
+    assert.equal(launches, 0);
+  } finally {
+    await session.close();
+    if (previousLimit === undefined) delete process.env.CLI_MEMORY_MAX_WEB_BYTES;
+    else process.env.CLI_MEMORY_MAX_WEB_BYTES = previousLimit;
+  }
+});
+
+test('URL loader enforces streamed response and rendered HTML limits', async () => {
+  clearBackendModules();
+  const previousLimit = process.env.CLI_MEMORY_MAX_WEB_BYTES;
+  process.env.CLI_MEMORY_MAX_WEB_BYTES = '32';
+  const { createUrlLoadSession } = require('../bin/lib/document-backend/docs-loader');
+  const encoder = new TextEncoder();
+  const streamSession = createUrlLoadSession({
+    async fetchImpl() {
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('12345678901234567890'));
+          controller.enqueue(encoder.encode('12345678901234567890'));
+          controller.close();
+        },
+      }), { headers: { 'content-type': 'text/plain' } });
+    },
+  });
+  try {
+    const streamed = await streamSession.load('https://example.test/oversized-stream');
+    assert.equal(streamed.skipped, true);
+    assert.match(streamed.reason, /32-byte web document limit/);
+    await streamSession.close();
+
+    process.env.CLI_MEMORY_MAX_WEB_BYTES = '100';
+    let contextCloses = 0;
+    const renderSession = createUrlLoadSession({
+      async fetchImpl() {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get(name) { return name === 'content-type' ? 'text/html' : null; } },
+          async text() { return '<html><body><div id="root"></div><script src="app.js"></script></body></html>'; },
+        };
+      },
+      async launchBrowser() {
+        return {
+          async newContext() {
+            return {
+              async newPage() {
+                return {
+                  async goto() {},
+                  async waitForTimeout() {},
+                  async content() { return `<html><body>${'x'.repeat(120)}</body></html>`; },
+                };
+              },
+              async close() { contextCloses += 1; },
+            };
+          },
+          async close() {},
+        };
+      },
+    });
+    const rendered = await renderSession.load('https://example.test/oversized-render');
+    assert.equal(rendered.skipped, true);
+    assert.match(rendered.reason, /rendered HTML exceeds the 100-byte web document limit/);
+    assert.equal(contextCloses, 1);
+    await renderSession.close();
+  } finally {
+    if (previousLimit === undefined) delete process.env.CLI_MEMORY_MAX_WEB_BYTES;
+    else process.env.CLI_MEMORY_MAX_WEB_BYTES = previousLimit;
   }
 });
 

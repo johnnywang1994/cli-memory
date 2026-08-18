@@ -59,6 +59,7 @@
     "express": "4.22.2",
     "mammoth": "1.12.1",
     "ollama": "0.6.3",
+    "playwright-core": "1.62.1",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "react-router-dom": "7.18.2",

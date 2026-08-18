@@ -121,7 +121,7 @@ const MEMORY_TOOL_SPECS = [
   { name: 'migrate-topic-schema', description: 'Repair one topic table after a breaking schema change', input: ['topicKey'] },
   { name: 'reindex-topic', description: 'Rebuild vectors for one topic under the active embedding config', input: ['topicKey'] },
   { name: 'prune-memories', description: 'Preview or delete low-value memories', input: ['topicKey'] },
-  { name: 'index-docs', description: 'Index local files (txt/md/html/csv/docx) into a doc collection', input: ['topicKey', 'paths'] },
+  { name: 'index-docs', description: 'Index local files, directories, or http/https URLs into a doc collection', input: ['topicKey', 'paths'] },
   { name: 'search-docs', description: 'Search chunks inside a doc collection', input: ['topicKey', 'query'] },
   { name: 'list-docs', description: 'List sources indexed in a doc collection', input: ['topicKey'] },
   { name: 'delete-docs', description: 'Delete one doc collection and all its chunks', input: ['topicKey'] },
@@ -631,11 +631,11 @@ program
     await startServer(options);
   });
 
-const docCommand = program.command('doc').description('index and search local documents');
+const docCommand = program.command('doc').description('index and search documents');
 
 docCommand
   .command('index <paths...>')
-  .description('index files or directories into a doc collection')
+  .description('index files, directories, or http/https URLs into a doc collection')
   .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
   .option('--replace', 're-index sources even when unchanged')
   .action(async (paths: string[], options: MemoryCommandOptions) => {
@@ -973,7 +973,7 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
     const topicKey = requireTopicKey(readString(p, 'topicKey', true));
     const paths = readStringArray(p, 'paths') ?? [];
     if (paths.length === 0) {
-      throw new Error('paths must be an array of file or directory paths');
+      throw new Error('paths must be an array of file paths, directory paths, or http/https URLs');
     }
     return indexDocs(topicKey, paths, { replace: readBoolean(p, 'replace') });
   },

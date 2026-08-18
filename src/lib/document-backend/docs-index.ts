@@ -1,10 +1,11 @@
 import { randomUUID } from 'crypto';
+import * as path from 'path';
 import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
 import { DOCS_CHUNK_OVERLAP, DOCS_CHUNK_SIZE } from '../memory-backend/config';
 import { getActiveEmbeddingTuple, MULTILINGUAL_DOCUMENT_PREFIX } from '../memory-backend/embedding';
 import { embed } from '../memory-backend/ollama';
 import { escapeSqlString, ensureDocsTable, getReadyDocsTable, type DocChunkRow } from './docs-db';
-import { loadDocumentsFromPath, type LoadedSource } from './docs-loader';
+import { createUrlLoadSession, isHttpUrl, loadDocumentsFromPath, type LoadedSource } from './docs-loader';
 
 export type IndexDocsResult = {
   topicKey: string;
@@ -18,10 +19,32 @@ export type IndexDocsResult = {
 export async function indexDocs(topicKey: string, inputs: string[], options: { replace?: boolean } = {}): Promise<IndexDocsResult> {
   const normalizedTopicKey = requireTopicKey(topicKey);
   const sources: LoadedSource[] = [];
-  for (const input of inputs) {
-    sources.push(...await loadDocumentsFromPath(input));
+  const urlSession = createUrlLoadSession();
+  try {
+    for (const input of inputs) {
+      if (isHttpUrl(input)) {
+        sources.push(await urlSession.load(input));
+        continue;
+      }
+      try {
+        sources.push(...await loadDocumentsFromPath(input));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        sources.push({ source: input, contentHash: '', documents: [], skipped: true, reason: `failed to read path: ${message}` });
+      }
+    }
+    return await indexLoadedSources(normalizedTopicKey, inputs, sources, options);
+  } finally {
+    await urlSession.close();
   }
+}
 
+async function indexLoadedSources(
+  normalizedTopicKey: string,
+  inputs: string[],
+  sources: LoadedSource[],
+  options: { replace?: boolean },
+): Promise<IndexDocsResult> {
   const skipped = sources
     .filter((source) => source.skipped)
     .map((source) => ({ source: source.source, reason: source.reason ?? 'unknown' }));
@@ -62,8 +85,13 @@ export async function indexDocs(topicKey: string, inputs: string[], options: { r
   const unchanged = uniqueValid.length - toIndex.length;
 
   if (options.replace && table) {
-    const validSources = new Set(uniqueValid.map((source) => source.source));
-    const staleSources = [...existingHashes.keys()].filter((source) => !validSources.has(source));
+    const retainedSources = new Set(sources.map((source) => source.source));
+    const failedPathRoots = sources
+      .filter((source) => source.skipped && !isHttpUrl(source.source) && source.reason?.startsWith('failed to read path:'))
+      .map((source) => path.resolve(source.source));
+    const staleSources = [...existingHashes.keys()].filter((source) => (
+      !retainedSources.has(source) && !failedPathRoots.some((root) => isPathWithin(source, root))
+    ));
     for (const staleSource of staleSources) {
       await table.delete(`source = '${escapeSqlString(staleSource)}'`);
     }
@@ -132,6 +160,14 @@ export async function indexDocs(topicKey: string, inputs: string[], options: { r
     unchanged,
     skipped,
   };
+}
+
+function isPathWithin(source: string, root: string): boolean {
+  if (isHttpUrl(source)) {
+    return false;
+  }
+  const relative = path.relative(root, path.resolve(source));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 async function splitSourceIntoChunks(source: LoadedSource, splitter: RecursiveCharacterTextSplitter): Promise<Array<{ text: string; metadata: Record<string, unknown> }>> {

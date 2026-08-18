@@ -123,7 +123,7 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - `migrate-schema --topic <topicKey>`
 - `reindex --topic <topicKey> [--mode stale|all] [--limit N] [--offset N]`
 - `prune --topic <topicKey> [--max-importance N] [--max-age-days N] [--max-access-count N] [--memory-types <csv>] [--exclude-memory-types <csv>] [--apply]`
-- `doc index <paths...> --topic <topicKey> [--replace]`
+- `doc index <paths-or-urls...> --topic <topicKey> [--replace]`
 - `doc search <query> --topic <topicKey> [--limit N] [--source <text>]`
 - `doc list --topic <topicKey>`
 - `doc collections`
@@ -143,7 +143,7 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - Search supports `fts`, `vector`, and `hybrid`; `retrieve-context` performs anchor and follow-up retrieval.
 - `list` and `search` may return `vectorCompatibility` and `reindexHint` when a topic contains legacy or incompatible vectors.
 - `list` and `search` accept `--created-after`, `--created-before`, `--updated-after`, and `--updated-before` with ISO 8601 timestamps for time-window filtering. The same parameters are available in `call list-memories` and `call search-memories`.
-- `doc` commands index local files (txt/md/html/csv/docx) into topic-scoped LanceDB collections stored separately from memories. Unchanged files are skipped via content hash unless `--replace` is passed. Legacy `.doc`/`.xlsx` files are skipped with conversion hints. Machine-call equivalents: `index-docs`, `search-docs`, `list-docs`, `delete-docs`.
+- `doc` commands index local files (txt/md/html/csv/docx), directories, and HTTP(S) URLs into topic-scoped LanceDB collections stored separately from memories. URLs use direct fetch first and only use an installed Chromium-family browser for empty SPA shells (`CLI_MEMORY_BROWSER_PATH` can select it); no browser is downloaded. Unchanged extracted content is skipped via content hash unless `--replace` is passed. Legacy `.doc`/`.xlsx` files are skipped with conversion hints. Machine-call equivalents: `index-docs`, `search-docs`, `list-docs`, `delete-docs`.
 - `tools` and `call` provide discovery and JSON invocation for agent automation.
 - `store`, `update`, `extract`, `capture`, `call`, and `import` support pipe-based workflows through `--stdin` where applicable.
 
