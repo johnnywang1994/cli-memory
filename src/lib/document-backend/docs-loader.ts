@@ -3,7 +3,6 @@ import { existsSync } from 'fs';
 import { readFile, readdir, realpath, stat } from 'fs/promises';
 import * as path from 'path';
 import { Document } from '@langchain/core/documents';
-import type { Browser, BrowserType, LaunchOptions } from 'playwright-core';
 
 export type LoadedSource = {
   source: string;
@@ -16,7 +15,6 @@ export type LoadedSource = {
 export type DocFormat = 'text' | 'html' | 'csv' | 'docx';
 
 type FetchLike = typeof fetch;
-type BrowserLauncher = () => Promise<Browser>;
 
 export type UrlLoadSession = {
   load(url: string): Promise<LoadedSource>;
@@ -56,15 +54,9 @@ export function isHttpUrl(input: string): boolean {
   }
 }
 
-export function createUrlLoadSession(options: { fetchImpl?: FetchLike; launchBrowser?: BrowserLauncher } = {}): UrlLoadSession {
+export function createUrlLoadSession(options: { fetchImpl?: FetchLike } = {}): UrlLoadSession {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const maxBytes = getMaxWebBytes();
-  let browserPromise: Promise<Browser> | undefined;
-
-  const getBrowser = () => {
-    browserPromise ??= (options.launchBrowser ?? launchSystemBrowser)();
-    return browserPromise;
-  };
 
   return {
     async load(url: string): Promise<LoadedSource> {
@@ -97,18 +89,9 @@ export function createUrlLoadSession(options: { fetchImpl?: FetchLike; launchBro
           return loadedUrl(url, pageContent, 'text');
         }
 
-        let extracted = extractUrlHtml(raw);
-        if (isInsufficientHtml(raw)) {
-          let renderedHtml: string;
-          try {
-            renderedHtml = await renderUrl(await getBrowser(), url, maxBytes);
-          } catch (error) {
-            return skippedUrl(url, `browser rendering failed after an empty HTML response: ${errorMessage(error)}`);
-          }
-          if (isInsufficientHtml(renderedHtml)) {
-            return skippedUrl(url, 'browser rendered the page, but it still contained too little useful text');
-          }
-          extracted = extractUrlHtml(renderedHtml);
+        const extracted = extractUrlHtml(raw);
+        if (!extracted.pageContent.trim()) {
+          return skippedUrl(url, 'fetched HTML contained no extractable text');
         }
         return loadedUrl(url, extracted.pageContent, 'html', extracted.title);
       } catch (error) {
@@ -116,14 +99,7 @@ export function createUrlLoadSession(options: { fetchImpl?: FetchLike; launchBro
       }
     },
     async close(): Promise<void> {
-      if (!browserPromise) {
-        return;
-      }
-      try {
-        await (await browserPromise).close();
-      } catch {
-        // A failed launch has no browser to close; close errors should not fail the batch.
-      }
+      // No browser to close for static fetch only
     },
   };
 }
@@ -205,11 +181,12 @@ function parseHtml(filePath: string, html: string): Document[] {
   const $ = cheerio.load(html);
   const title = $('title').first().text().trim();
   const body = $('body');
+  $('script, style, noscript, template, svg').remove();
   const rawText = body.length > 0 ? body.text() : $.text();
   const pageContent = normalizeWhitespace(rawText);
   return [new Document({
     pageContent: title ? `${title}\n\n${pageContent}` : pageContent,
-    metadata: { source: filePath, format: 'html', title: title || undefined },
+    metadata: { source: filePath, format: 'text', originalFormat: 'html', title: title || undefined },
   })];
 }
 
@@ -289,11 +266,11 @@ function normalizeWhitespace(value: string): string {
   return value.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-function loadedUrl(source: string, pageContent: string, format: 'text' | 'html', title?: string): LoadedSource {
+function loadedUrl(source: string, pageContent: string, originalFormat: 'text' | 'html', title?: string): LoadedSource {
   return {
     source,
     contentHash: createHash('sha256').update(pageContent, 'utf-8').digest('hex'),
-    documents: [new Document({ pageContent, metadata: { source, format, title: title || undefined, url: source } })],
+    documents: [new Document({ pageContent, metadata: { source, format: 'text', originalFormat, title: title || undefined, url: source } })],
     skipped: false,
   };
 }
@@ -304,95 +281,6 @@ function skippedUrl(source: string, reason: string): LoadedSource {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-async function renderUrl(browser: Browser, url: string, maxBytes: number): Promise<string> {
-  const context = await browser.newContext();
-  try {
-    const page = await context.newPage();
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
-    let previous = '';
-    let stableChecks = 0;
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline && stableChecks < 2) {
-      await page.waitForTimeout(250);
-      const currentHtml = await page.content();
-      ensureWithinSize(currentHtml, maxBytes, 'rendered HTML');
-      const current = extractUrlHtml(currentHtml).pageContent;
-      if (!isInsufficientHtml(currentHtml) && current === previous) {
-        stableChecks += 1;
-      } else {
-        stableChecks = 0;
-        previous = current;
-      }
-    }
-    const html = await page.content();
-    ensureWithinSize(html, maxBytes, 'rendered HTML');
-    return html;
-  } finally {
-    await context.close();
-  }
-}
-
-async function launchSystemBrowser(): Promise<Browser> {
-  const { chromium } = await import('playwright-core');
-  const attempts: Array<{ label: string; options: LaunchOptions }> = [];
-  const explicitPath = process.env.CLI_MEMORY_BROWSER_PATH?.trim();
-  if (explicitPath) {
-    attempts.push({ label: `CLI_MEMORY_BROWSER_PATH (${explicitPath})`, options: { executablePath: explicitPath } });
-  }
-  attempts.push(
-    { label: 'Chrome channel', options: { channel: 'chrome' } },
-    { label: 'Microsoft Edge channel', options: { channel: 'msedge' } },
-  );
-  for (const executablePath of commonBrowserPaths()) {
-    if (existsSync(executablePath) && executablePath !== explicitPath) {
-      attempts.push({ label: executablePath, options: { executablePath } });
-    }
-  }
-
-  const failures: string[] = [];
-  for (const attempt of attempts) {
-    try {
-      return await launchBrowser(chromium, attempt.options);
-    } catch (error) {
-      failures.push(`${attempt.label}: ${errorMessage(error).split('\n')[0]}`);
-    }
-  }
-  throw new Error(`no system Chromium-family browser could be launched. Set CLI_MEMORY_BROWSER_PATH to Chrome, Edge, Chromium, or Brave. ${failures.join('; ')}`);
-}
-
-function launchBrowser(chromium: BrowserType, options: LaunchOptions): Promise<Browser> {
-  return chromium.launch({ ...options, headless: true });
-}
-
-function commonBrowserPaths(): string[] {
-  const localAppData = process.env.LOCALAPPDATA ?? '';
-  const programFiles = process.env.PROGRAMFILES ?? '';
-  const programFilesX86 = process.env['PROGRAMFILES(X86)'] ?? '';
-  const windowsPaths = process.platform === 'win32' ? [
-    localAppData && path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    localAppData && path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    localAppData && path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-    programFiles && path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    programFiles && path.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    programFiles && path.join(programFiles, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-    programFilesX86 && path.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-  ].filter((candidate): candidate is string => Boolean(candidate) && path.isAbsolute(candidate)) : [];
-  return [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/microsoft-edge',
-    '/usr/bin/microsoft-edge-stable',
-    '/usr/bin/brave-browser',
-    ...windowsPaths,
-  ].filter(Boolean);
 }
 
 function getMaxWebBytes(): number {

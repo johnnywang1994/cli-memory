@@ -201,7 +201,7 @@ test('URL fetch errors are returned as skipped sources without failing the batch
   }
 });
 
-test('URL browser fallback errors are actionable skipped sources', async () => {
+test('URL with insufficient HTML (SPA shell) is skipped without browser fallback', async () => {
   clearBackendModules();
   const { createUrlLoadSession } = require('../bin/lib/document-backend/docs-loader');
   const session = createUrlLoadSession({
@@ -213,13 +213,11 @@ test('URL browser fallback errors are actionable skipped sources', async () => {
         async text() { return '<html><body><div id="root"></div><script src="app.js"></script></body></html>'; },
       };
     },
-    async launchBrowser() { throw new Error('set CLI_MEMORY_BROWSER_PATH to an installed browser'); },
   });
 
   const result = await session.load('https://example.test/app');
   assert.equal(result.skipped, true);
-  assert.match(result.reason, /browser rendering failed/);
-  assert.match(result.reason, /CLI_MEMORY_BROWSER_PATH/);
+  assert.match(result.reason, /no extractable text/);
   await session.close();
 });
 
@@ -342,7 +340,7 @@ test('replace preserves current-directory children when an equivalent path fails
   }
 });
 
-test('URL loader falls back only for insufficient HTML and shares one browser across rendered URLs', async () => {
+test('isInsufficientHtml detects SPA shells but static fetch does not use browser fallback', async () => {
   clearBackendModules();
   const { createUrlLoadSession, isInsufficientHtml } = require('../bin/lib/document-backend/docs-loader');
   assert.equal(isInsufficientHtml('<html><body><div id="root"></div><script src="app.js"></script></body></html>'), true);
@@ -356,62 +354,39 @@ test('URL loader falls back only for insufficient HTML and shares one browser ac
   assert.equal(isInsufficientHtml('<html><body><p>Short useful note.</p></body></html>'), false);
   assert.equal(isInsufficientHtml('<html><body><article>This complete static page contains enough useful documentation text to index directly without browser rendering.</article></body></html>'), false);
 
-  let launches = 0;
-  let contexts = 0;
-  let contextCloses = 0;
-  let browserCloses = 0;
-  let contentChecks = 0;
-  const browser = {
-    async newContext() {
-      contexts += 1;
+  // Static fetch with insufficient HTML returns skipped, no browser launched
+  const session = createUrlLoadSession({
+    async fetchImpl() {
       return {
-        async newPage() {
-          return {
-            async goto() {},
-            async waitForTimeout() {},
-            async content() {
-              contentChecks += 1;
-              return contentChecks <= 2
-                ? '<html><body><div id="root">Loading</div></body></html>'
-                : '<html><head><title>Rendered</title></head><body><div id="root">Rendered documentation content is now stable and long enough for useful indexing.</div></body></html>';
-            },
-          };
-        },
-        async close() { contextCloses += 1; },
+        ok: true,
+        status: 200,
+        headers: { get() { return 'text/html'; } },
+        async text() { return '<html><body><div id="root"></div><script src="app.js"></script></body></html>'; },
       };
     },
-    async close() { browserCloses += 1; },
-  };
-  const fetchImpl = async (url) => ({
-    ok: true,
-    status: 200,
-    headers: { get() { return 'text/html'; } },
-    async text() {
-      return String(url).includes('static')
-        ? '<html><body>This static documentation response has enough useful content and must not launch a browser process.</body></html>'
-        : '<html><body><div id="root"></div><script src="app.js"></script></body></html>';
+  });
+
+  const result = await session.load('https://example.test/app');
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /no extractable text/);
+
+  // Static fetch with sufficient HTML succeeds
+  const session2 = createUrlLoadSession({
+    async fetchImpl() {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get() { return 'text/html'; } },
+        async text() { return '<html><body><article>This complete static page contains enough useful documentation text to index directly without browser rendering.</article></body></html>'; },
+      };
     },
   });
-  const session = createUrlLoadSession({
-    fetchImpl,
-    async launchBrowser() { launches += 1; return browser; },
-  });
-
-  const staticResult = await session.load('https://example.test/static');
-  assert.equal(staticResult.skipped, false);
-  assert.equal(launches, 0, 'static HTML must not launch a browser');
-
-  const firstDynamic = await session.load('https://example.test/app-one');
-  const secondDynamic = await session.load('https://example.test/app-two');
-  assert.equal(firstDynamic.skipped, false);
-  assert.equal(secondDynamic.skipped, false);
-  assert.equal(launches, 1, 'dynamic URLs should share one browser process');
-  assert.equal(contexts, 2, 'each dynamic URL should use an isolated context');
-  assert.equal(contextCloses, 2);
-  assert.ok(contentChecks >= 6, 'rendering should not settle while the page only contains loading text');
+  const result2 = await session2.load('https://example.test/static');
+  assert.equal(result2.skipped, false);
+  assert.ok(result2.documents.length > 0);
 
   await session.close();
-  assert.equal(browserCloses, 1);
+  await session2.close();
 });
 
 test('URL loader rejects oversized responses before browser fallback', async () => {
@@ -443,7 +418,7 @@ test('URL loader rejects oversized responses before browser fallback', async () 
   }
 });
 
-test('URL loader enforces streamed response and rendered HTML limits', async () => {
+test('URL loader enforces streamed response and fetched HTML limits', async () => {
   clearBackendModules();
   const previousLimit = process.env.CLI_MEMORY_MAX_WEB_BYTES;
   process.env.CLI_MEMORY_MAX_WEB_BYTES = '32';
@@ -466,40 +441,22 @@ test('URL loader enforces streamed response and rendered HTML limits', async () 
     assert.match(streamed.reason, /32-byte web document limit/);
     await streamSession.close();
 
+    // Test oversized HTML response (no browser fallback)
     process.env.CLI_MEMORY_MAX_WEB_BYTES = '100';
-    let contextCloses = 0;
-    const renderSession = createUrlLoadSession({
+    const htmlSession = createUrlLoadSession({
       async fetchImpl() {
         return {
           ok: true,
           status: 200,
           headers: { get(name) { return name === 'content-type' ? 'text/html' : null; } },
-          async text() { return '<html><body><div id="root"></div><script src="app.js"></script></body></html>'; },
-        };
-      },
-      async launchBrowser() {
-        return {
-          async newContext() {
-            return {
-              async newPage() {
-                return {
-                  async goto() {},
-                  async waitForTimeout() {},
-                  async content() { return `<html><body>${'x'.repeat(120)}</body></html>`; },
-                };
-              },
-              async close() { contextCloses += 1; },
-            };
-          },
-          async close() {},
+          async text() { return `<html><body>${'x'.repeat(120)}</body></html>`; },
         };
       },
     });
-    const rendered = await renderSession.load('https://example.test/oversized-render');
-    assert.equal(rendered.skipped, true);
-    assert.match(rendered.reason, /rendered HTML exceeds the 100-byte web document limit/);
-    assert.equal(contextCloses, 1);
-    await renderSession.close();
+    const oversizedHtml = await htmlSession.load('https://example.test/oversized-html');
+    assert.equal(oversizedHtml.skipped, true);
+    assert.match(oversizedHtml.reason, /100-byte web document limit/);
+    await htmlSession.close();
   } finally {
     if (previousLimit === undefined) delete process.env.CLI_MEMORY_MAX_WEB_BYTES;
     else process.env.CLI_MEMORY_MAX_WEB_BYTES = previousLimit;

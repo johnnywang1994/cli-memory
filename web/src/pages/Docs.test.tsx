@@ -52,7 +52,7 @@ test('docs index posts paths and reports indexed chunks', async () => {
     return response([]);
   });
   renderDocs();
-  const textarea = await screen.findByLabelText(/Index files or directories/);
+  const textarea = await screen.findByLabelText(/Index files, directories, or http/);
   fireEvent.change(textarea, { target: { value: '/notes.md' } });
   fireEvent.click(screen.getByRole('button', { name: 'Index' }));
   expect(await screen.findByText(/Indexed 1 files → 2 chunks/)).toBeVisible();

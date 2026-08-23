@@ -46,6 +46,7 @@ import { installSkill } from './lib/skill-installer';
 import {
   deleteDocSource,
   deleteDocs,
+  indexDocContent,
   indexDocs,
   listDocCollections,
   listDocs,
@@ -63,6 +64,8 @@ type MemoryCommandOptions = {
   confidence?: number;
   sourceConversation?: string;
   source?: string;
+  title?: string;
+  format?: 'text' | 'html';
   input?: string;
   file?: string;
   output?: string;
@@ -122,6 +125,7 @@ const MEMORY_TOOL_SPECS = [
   { name: 'reindex-topic', description: 'Rebuild vectors for one topic under the active embedding config', input: ['topicKey'] },
   { name: 'prune-memories', description: 'Preview or delete low-value memories', input: ['topicKey'] },
   { name: 'index-docs', description: 'Index local files, directories, or http/https URLs into a doc collection', input: ['topicKey', 'paths'] },
+  { name: 'index-doc-content', description: 'Index raw text/HTML content into a doc collection (for MCP Chrome extracted content)', input: ['topicKey', 'content'] },
   { name: 'search-docs', description: 'Search chunks inside a doc collection', input: ['topicKey', 'query'] },
   { name: 'list-docs', description: 'List sources indexed in a doc collection', input: ['topicKey'] },
   { name: 'delete-docs', description: 'Delete one doc collection and all its chunks', input: ['topicKey'] },
@@ -692,6 +696,27 @@ docCommand
     printJson({ ok: true, ...await deleteDocSource(topicKey, options.source as string) });
   });
 
+docCommand
+  .command('index-content')
+  .description('index raw text/HTML content into a doc collection (for MCP Chrome extracted content)')
+  .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
+  .option('-s, --source <url>', 'source URL/identifier for provenance')
+  .option('--title <text>', 'document title')
+  .option('--format <type>', 'content format: text or html', 'text')
+  .option('--replace', 're-index even when content hash matches')
+  .option('--stdin', 'read content from stdin')
+  .action(async (options: MemoryCommandOptions) => {
+    const topicKey = requireTopicKey(options.topic);
+    const content = await resolveContent(undefined, true);
+    const result = await indexDocContent(topicKey, content, {
+      source: options.source,
+      title: options.title,
+      format: options.format as 'text' | 'html',
+      replace: options.replace,
+    });
+    printJson({ ok: true, ...result });
+  });
+
 program.parseAsync(process.argv).catch((error: unknown) => {
   if (error instanceof CommanderError && error.code === 'commander.helpDisplayed') {
     return;
@@ -976,6 +1001,16 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
       throw new Error('paths must be an array of file paths, directory paths, or http/https URLs');
     }
     return indexDocs(topicKey, paths, { replace: readBoolean(p, 'replace') });
+  },
+  'index-doc-content': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    const content = readString(p, 'content', true) as string;
+    return indexDocContent(topicKey, content, {
+      source: readString(p, 'source'),
+      title: readString(p, 'title'),
+      format: readString(p, 'format') as 'text' | 'html' | undefined,
+      replace: readBoolean(p, 'replace'),
+    });
   },
   'search-docs': async (p) => {
     const topicKey = requireTopicKey(readString(p, 'topicKey', true));
