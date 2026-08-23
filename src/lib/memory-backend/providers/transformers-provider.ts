@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { EMBEDDING_CACHE_DIR, EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION } from '../config';
+import { EMBEDDING_CACHE_DIR, EMBEDDING_INACTIVITY_TIMEOUT_MS, EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION } from '../config';
 import { setEmbeddingRuntimeStatus } from '../embedding-status';
 import type { ActiveEmbeddingInfo, EmbeddingProvider } from '../provider';
 
@@ -10,10 +10,40 @@ type AutoModel = Awaited<ReturnType<TransformersModule['AutoModel']['from_pretra
 const dynamicImport = new Function('specifier', 'return import(specifier)') as (specifier: string) => Promise<unknown>;
 
 export async function createTransformersEmbeddingProvider(): Promise<EmbeddingProvider> {
+  // Guard against concurrent load attempts (and retry after a failed load).
+  // A single in-flight/failed promise is shared so concurrent embed()/info()
+  // calls never each build their own model instance in the same process.
   let runtimePromise: Promise<TransformersRuntime> | null = null;
-  const getRuntime = () => {
+  let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearInactivityTimer = () => {
+    if (inactivityTimer) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = null;
+    }
+  };
+
+  const scheduleIdleUnload = () => {
+    clearInactivityTimer();
+    if (EMBEDDING_INACTIVITY_TIMEOUT_MS <= 0 || !runtimePromise) {
+      return;
+    }
+    inactivityTimer = setTimeout(() => {
+      inactivityTimer = null;
+      void unloadRuntime();
+    }, EMBEDDING_INACTIVITY_TIMEOUT_MS);
+    if (typeof inactivityTimer.unref === 'function') {
+      inactivityTimer.unref();
+    }
+  };
+
+  const getRuntime = (): Promise<TransformersRuntime> => {
     if (!runtimePromise) {
       runtimePromise = loadRuntime().catch((error) => {
+        // Reset so a transient failure (e.g. network during download) can be
+        // retried on the next call instead of being permanently cached.
+        runtimePromise = null;
+        clearInactivityTimer();
         setEmbeddingRuntimeStatus({
           state: 'error',
           phase: 'error',
@@ -28,17 +58,47 @@ export async function createTransformersEmbeddingProvider(): Promise<EmbeddingPr
     return runtimePromise;
   };
 
+  const unloadRuntime = async (): Promise<void> => {
+    clearInactivityTimer();
+    const loaded = runtimePromise;
+    if (!loaded) {
+      return;
+    }
+    runtimePromise = null;
+    try {
+      const runtime = await loaded;
+      if (runtime.dispose) {
+        await runtime.dispose();
+      }
+    } catch {
+      // The runtime failed to load or dispose; nothing to reclaim.
+    }
+    setEmbeddingRuntimeStatus({
+      state: 'idle',
+      phase: 'idle',
+      message: `Embedding runtime for ${EMBEDDING_MODEL} unloaded after inactivity.`,
+      backend: 'transformers',
+      embeddingModel: EMBEDDING_MODEL,
+    });
+  };
+
   return {
     embed: async (text) => {
       const runtime = await getRuntime();
-      return embedWithRuntime(runtime, text);
+      try {
+        return await embedWithRuntime(runtime, text);
+      } finally {
+        scheduleIdleUnload();
+      }
     },
     getActiveEmbeddingInfo: async () => {
       const runtime = await getRuntime();
+      scheduleIdleUnload();
       return runtime.activeEmbeddingInfo;
     },
     getActiveEmbeddingDimension: async () => {
       const runtime = await getRuntime();
+      scheduleIdleUnload();
       return runtime.dimension;
     },
   };
@@ -49,6 +109,7 @@ type TransformersRuntime = {
   model: AutoModel;
   activeEmbeddingInfo: ActiveEmbeddingInfo;
   dimension: number;
+  dispose(): Promise<void>;
 };
 
 async function loadRuntime(): Promise<TransformersRuntime> {
@@ -108,6 +169,20 @@ async function loadRuntime(): Promise<TransformersRuntime> {
       embeddingVersion,
     },
     dimension,
+    dispose: async () => {
+      const disposeIfPresent = async (target: unknown): Promise<void> => {
+        const candidate = target as { dispose?: unknown };
+        if (candidate && typeof candidate.dispose === 'function') {
+          try {
+            await (candidate.dispose as () => Promise<unknown>)();
+          } catch {
+            // Dispose is best-effort; ignore failures.
+          }
+        }
+      };
+      await disposeIfPresent(model);
+      await disposeIfPresent(tokenizer);
+    },
   } satisfies TransformersRuntime;
   setEmbeddingRuntimeStatus({
     state: 'ready',

@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import * as path from 'path';
+import { stat } from 'fs/promises';
 import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
 import { DOCS_CHUNK_OVERLAP, DOCS_CHUNK_SIZE } from '../memory-backend/config';
 import { buildDocChunkEmbeddingText, embed, getActiveEmbeddingDimension, getActiveEmbeddingTuple } from '../memory-backend/embedding';
@@ -14,6 +15,77 @@ export type IndexDocsResult = {
   unchanged: number;
   skipped: Array<{ source: string; reason: string }>;
 };
+
+export type IndexChunkOptions = {
+  topicKey: string;
+  source: string;
+  content: string;
+  metadata: Record<string, unknown>;
+  contentHash: string;
+  replace?: boolean;
+};
+
+export async function indexChunks(options: IndexChunkOptions): Promise<{ chunksStored: number; unchanged: boolean }> {
+  const { topicKey, source, content, metadata, contentHash, replace } = options;
+  const normalizedTopicKey = requireTopicKey(topicKey);
+  const active = await getActiveEmbeddingTuple();
+  const activeVectorDimension = await getActiveEmbeddingDimension();
+  const existingKey = `${contentHash}|${active.embeddingModel}|${active.embeddingVersion}|${activeVectorDimension}`;
+
+  const table = await getReadyDocsTable(normalizedTopicKey);
+  if (table) {
+    const tableVectorDimension = await getDocsVectorDimension(table);
+    const rows = await table.query().select(['source', 'contentHash', 'embeddingModel', 'embeddingVersion'] as string[]).toArray();
+    for (const row of rows) {
+      if (String(row.source) === source) {
+        const existing = `${String(row.contentHash)}|${String(row.embeddingModel ?? '')}|${String(row.embeddingVersion ?? '')}|${tableVectorDimension ?? ''}`;
+        if (existing === existingKey && !replace) {
+          return { chunksStored: 0, unchanged: true };
+        }
+      }
+    }
+  }
+
+  const splitter = new RecursiveCharacterTextSplitter({
+    chunkSize: Math.max(DOCS_CHUNK_SIZE, DOCS_CHUNK_OVERLAP + 1),
+    chunkOverlap: DOCS_CHUNK_OVERLAP,
+    separators: ['\n\n', '\n', '.', '。', '!', '！', '?', '？', ' ', ''],
+  });
+
+  const parts = await splitter.splitText(content);
+  if (parts.length === 0) {
+    return { chunksStored: 0, unchanged: false };
+  }
+
+  const now = new Date().toISOString();
+  const rows: DocChunkRow[] = [];
+
+  for (let i = 0; i < parts.length; i++) {
+    const vector = await embed(buildDocChunkEmbeddingText({ text: parts[i].trim(), title: String(metadata.title ?? '') }));
+    rows.push({
+      id: randomUUID(),
+      topicKey: normalizedTopicKey,
+      source,
+      chunkIndex: i,
+      text: parts[i].trim(),
+      metadata: JSON.stringify(metadata),
+      vector,
+      embeddingModel: active.embeddingModel,
+      embeddingVersion: active.embeddingVersion,
+      contentHash,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  if (table) {
+    await table.delete(`source = '${escapeSqlString(source)}'`);
+  }
+  const targetTable = table || await ensureDocsTable(normalizedTopicKey, rows);
+  await targetTable.add(rows);
+
+  return { chunksStored: rows.length, unchanged: false };
+}
 
 export async function indexDocs(topicKey: string, inputs: string[], options: { replace?: boolean } = {}): Promise<IndexDocsResult> {
   const normalizedTopicKey = requireTopicKey(topicKey);
@@ -103,11 +175,35 @@ async function indexLoadedSources(
 
   if (options.replace && table) {
     const retainedSources = new Set(sources.map((source) => source.source));
+
+    // `--replace` keeps a directory index in sync. A stale source is purged only
+    // when a *successfully scanned* directory in THIS call is its ancestor scope
+    // and it is no longer present. Descendants of failed directory scans are
+    // protected (never purged), and passing only individual file paths declares
+    // no directory scope — so re-indexing one edited file must not wipe out
+    // unchanged sibling files.
+    const directoryRoots = new Set<string>();
+    for (const input of inputs) {
+      if (isHttpUrl(input)) {
+        continue;
+      }
+      try {
+        if ((await stat(input)).isDirectory()) {
+          directoryRoots.add(path.resolve(input));
+        }
+      } catch {
+        // Unreadable/deleted path: existing descendants stay protected via failedPathRoots below.
+      }
+    }
     const failedPathRoots = sources
       .filter((source) => source.skipped && !isHttpUrl(source.source) && source.reason?.startsWith('failed to read path:'))
       .map((source) => path.resolve(source.source));
+
     const staleSources = [...existingHashes.keys()].filter((source) => (
-      !retainedSources.has(source) && !failedPathRoots.some((root) => isPathWithin(source, root))
+      !retainedSources.has(source)
+      && !failedPathRoots.some((root) => isPathWithin(source, root))
+      && directoryRoots.size > 0
+      && [...directoryRoots].some((root) => isPathWithin(source, root))
     ));
     for (const staleSource of staleSources) {
       await table.delete(`source = '${escapeSqlString(staleSource)}'`);

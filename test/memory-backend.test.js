@@ -39,10 +39,13 @@ function loadModules(env = {}) {
   else process.env.EMBEDDING_MODEL = env.EMBEDDING_MODEL;
   if (env.EMBEDDING_MODEL_REVISION === undefined) delete process.env.EMBEDDING_MODEL_REVISION;
   else process.env.EMBEDDING_MODEL_REVISION = env.EMBEDDING_MODEL_REVISION;
+  if (env.EMBEDDING_INACTIVITY_TIMEOUT_MS === undefined) delete process.env.EMBEDDING_INACTIVITY_TIMEOUT_MS;
+  else process.env.EMBEDDING_INACTIVITY_TIMEOUT_MS = String(env.EMBEDDING_INACTIVITY_TIMEOUT_MS);
   return {
     dbDir,
     config: require('../bin/lib/memory-backend/config'),
     embedding: require('../bin/lib/memory-backend/embedding'),
+    provider: require('../bin/lib/memory-backend/provider'),
     db: require('../bin/lib/memory-backend/db'),
     memory: require('../bin/lib/memory'),
     server: require('../bin/lib/memory-server'),
@@ -74,6 +77,55 @@ function semanticVector(input) {
     return [0.75, 0.25];
   }
   return [0, 1];
+}
+
+/** Build an injectable @huggingface/transformers module whose load attempts
+ * and disposals are observable, for testing the provider's model lifecycle. */
+function buildTransformersMock() {
+  const calls = { tokenizerLoads: 0, modelLoads: 0, tokenizerDisposes: 0, modelDisposes: 0 };
+  const makeTokenizer = () => {
+    calls.tokenizerLoads += 1;
+    return async (texts) => ({ texts });
+  };
+  const makeModel = () => {
+    calls.modelLoads += 1;
+    return async (inputs) => ({
+      sentence_embedding: {
+        dims: [inputs.texts.length, 3],
+        data: Float32Array.from(inputs.texts.flatMap((_text, index) => [index + 1, 2, 3])),
+      },
+    });
+  };
+  return {
+    calls,
+    install({ failLoads = 0 } = {}) {
+      let failuresRemaining = failLoads;
+      const previous = global.__cliMemoryTransformersModule;
+      global.__cliMemoryTransformersModule = {
+        env: {},
+        AutoTokenizer: {
+          from_pretrained: async () => {
+            if (failuresRemaining > 0) {
+              // Tokenizer loads first; fail that and leave model untouched.
+              failuresRemaining -= 1;
+              throw new Error('download failed');
+            }
+            const tokenizer = makeTokenizer();
+            tokenizer.dispose = async () => { calls.tokenizerDisposes += 1; };
+            return tokenizer;
+          },
+        },
+        AutoModel: {
+          from_pretrained: async () => {
+            const model = makeModel();
+            model.dispose = async () => { calls.modelDisposes += 1; };
+            return model;
+          },
+        },
+      };
+      return { previous, restore: () => { global.__cliMemoryTransformersModule = previous; } };
+    },
+  };
 }
 
 test('embedding text uses the fixed multilingual retrieval contract and exposes the active tuple', async () => {
@@ -167,6 +219,72 @@ test('default embedding backend uses local transformers with embeddinggemma prom
   } finally {
     restoreFetch();
     global.__cliMemoryTransformersModule = originalModule;
+  }
+});
+
+test('transformers provider dedups concurrent model loads in one process', async () => {
+  const mock = buildTransformersMock();
+  const installed = mock.install();
+  const restoreFetch = withFetchStub(async () => ({ ok: true, json: { sha: 'hf-commit-sha' } }));
+  try {
+    const { provider } = loadModules({ disableOllama: true });
+    const p = await provider.getEmbeddingProvider();
+    // Fire several entry points at once; the model must load exactly once.
+    const results = await Promise.all([
+      p.embed('alpha'),
+      p.embed('beta'),
+      p.getActiveEmbeddingInfo(),
+      p.getActiveEmbeddingDimension(),
+    ]);
+    assert.ok(results[3] === 3);
+    assert.equal(mock.calls.tokenizerLoads, 1);
+    assert.equal(mock.calls.modelLoads, 1);
+  } finally {
+    installed.restore();
+    restoreFetch();
+    global.__cliMemoryTransformersModule = undefined;
+  }
+});
+
+test('transformers provider retries after a transient load failure', async () => {
+  const mock = buildTransformersMock();
+  const installed = mock.install({ failLoads: 1 });
+  const restoreFetch = withFetchStub(async () => ({ ok: true, json: { sha: 'hf-commit-sha' } }));
+  try {
+    const { provider } = loadModules({ disableOllama: true });
+    const p = await provider.getEmbeddingProvider();
+    await assert.rejects(() => p.embed('boom'));
+    // Second call must retry (load resolved) rather than reusing a cached rejection.
+    const vector = await p.embed('retry');
+    assert.equal(vector.length, 3);
+    assert.equal(mock.calls.modelLoads, 1);
+  } finally {
+    installed.restore();
+    restoreFetch();
+    global.__cliMemoryTransformersModule = undefined;
+  }
+});
+
+test('transformers provider disposes the runtime after inactivity and reloads', async () => {
+  const mock = buildTransformersMock();
+  const installed = mock.install();
+  const restoreFetch = withFetchStub(async () => ({ ok: true, json: { sha: 'hf-commit-sha' } }));
+  try {
+    const { provider } = loadModules({ disableOllama: true, EMBEDDING_INACTIVITY_TIMEOUT_MS: 50 });
+    const p = await provider.getEmbeddingProvider();
+    await p.embed('warm');
+    assert.equal(mock.calls.modelLoads, 1);
+    // Let the idle timer fire and dispose the runtime.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(mock.calls.modelDisposes, 1);
+    assert.equal(mock.calls.tokenizerDisposes, 1);
+    // Next call triggers a fresh load.
+    await p.embed('again');
+    assert.equal(mock.calls.modelLoads, 2);
+  } finally {
+    installed.restore();
+    restoreFetch();
+    global.__cliMemoryTransformersModule = undefined;
   }
 });
 

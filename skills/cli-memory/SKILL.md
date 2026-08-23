@@ -92,7 +92,32 @@ cli-memory call list-docs '{"topicKey":"project-name"}'
 cli-memory call delete-docs '{"topicKey":"project-name"}'
 ```
 
+When updating doc collections, always re-index the **original directory scope**, never a single edited file with `replace: true`:
+
+- To refresh one changed file, pass that file path *without* `replace` (it is updated in place).
+- `replace: true` should only be used when re-scanning a **directory** so the index can drop files deleted from that directory. Passing only individual files with `replace: true` declares no directory scope and must not be used to "re-sync" a folder.
+
 Doc content is retrieval context, not durable memory: do not copy it into `store-memory` unless a genuine durable fact, decision, or preference is extracted.
+
+### Dynamic content via MCP Chrome
+
+The built-in `index-docs` fetches static HTML only. For JavaScript-rendered pages, SPAs, Cloudflare-protected sites, or pages requiring authentication:
+
+1. Use your MCP Chrome tool to navigate and extract the article/main content (e.g., `document.querySelector('article')?.innerText || document.body.innerText`)
+2. Pass the extracted text to `index-doc-content` with the source URL for provenance:
+
+```bash
+cli-memory call index-doc-content '{"topicKey":"project-name","content":"...extracted article text...","source":"https://example.com/article","title":"Article Title"}'
+```
+
+Or via stdin for longer content:
+```bash
+cat extracted.txt | cli-memory doc index-content -t project-name --source "https://example.com/article" --title "Article Title" --format text --stdin
+```
+
+Use `--format html` when the extracted content contains HTML tags you want preserved for structure; `--format text` (default) for plain text.
+
+This keeps the URL indexer simple (static fetch only) while giving you full browser automation via MCP Chrome.
 
 ## Guardrails
 

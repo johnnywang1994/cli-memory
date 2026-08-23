@@ -1,5 +1,5 @@
 import { DOC_CHUNK_COLUMNS, escapeSqlString, dropDocsTable, getDocsDb, getDocsVectorDimension, getReadyDocsTable, listDocsTables, toDocChunkRecord } from './document-backend/docs-db';
-import { indexDocs as runIndexDocs } from './document-backend/docs-index';
+import { indexDocs as runIndexDocs, indexChunks } from './document-backend/docs-index';
 import { searchDocs as runSearchDocs } from './document-backend/docs-search';
 import { buildCompatibilityClause, getActiveEmbeddingDimension, getActiveEmbeddingTuple } from './memory-backend/embedding';
 
@@ -9,6 +9,38 @@ export type { DocChunkRecord } from './document-backend/docs-db';
 
 export async function indexDocs(topicKey: string, inputs: string[], options: { replace?: boolean } = {}) {
   return runIndexDocs(topicKey, inputs, options);
+}
+
+export async function indexDocContent(topicKey: string, content: string, options: { source?: string; title?: string; format?: 'text' | 'html'; replace?: boolean } = {}): Promise<import('./document-backend/docs-index').IndexDocsResult> {
+  const normalizedTopicKey = requireTopicKey(topicKey);
+  const source = options.source ?? `raw-content:${Date.now()}`;
+  const title = options.title ?? '';
+  const format = options.format ?? 'text';
+
+  if (!content.trim()) {
+    throw new Error('content must not be empty');
+  }
+
+  const { createHash } = await import('crypto');
+  const contentHash = createHash('sha256').update(content, 'utf-8').digest('hex');
+
+  const result = await indexChunks({
+    topicKey: normalizedTopicKey,
+    source,
+    content,
+    metadata: { title, url: source, format },
+    contentHash,
+    replace: options.replace,
+  });
+
+  return {
+    topicKey: normalizedTopicKey,
+    inputs: [source],
+    filesScanned: 1,
+    chunksStored: result.chunksStored,
+    unchanged: result.unchanged ? 1 : 0,
+    skipped: [],
+  };
 }
 
 export async function searchDocs(topicKey: string, query: string, options: import('./document-backend/docs-search').SearchDocsOptions = {}) {

@@ -105,7 +105,8 @@ collection is scoped by `topicKey` and stored in `~/.config/cli-memory/docs-lanc
 | GET | `/api/docs/:topic/sources` | Sources in a collection with chunk counts |
 | GET | `/api/docs/:topic/browse` | Source-group browse view with assembled chunk text |
 | POST | `/api/docs/:topic/search` | Hybrid chunk search (`query`, optional `limit` 1–100, optional `source`) |
-| POST | `/api/docs/:topic/index` | Index files/directories (`paths` array, optional `replace`) |
+| POST | `/api/docs/:topic/index` | Index files/directories (`paths` array, optional `replace`) **static HTML only** |
+| POST | `/api/docs/:topic/index-content` | Index raw text/HTML content (`content`, optional `source`, `title`, `format`, `replace`) |
 | DELETE | `/api/docs/:topic/source` | Delete one source (`source` body field) |
 | DELETE | `/api/docs/:topic?confirm=:topic` | Delete the whole collection |
 
@@ -113,6 +114,10 @@ collection is scoped by `topicKey` and stored in `~/.config/cli-memory/docs-lanc
 curl -X POST http://127.0.0.1:3456/api/docs/api/index \
   -H 'content-type: application/json' \
   -d '{"paths":["./docs"],"replace":true}'
+
+curl -X POST http://127.0.0.1:3456/api/docs/api/index-content \
+  -H 'content-type: application/json' \
+  -d '{"content":"<article>Extracted article text</article>","source":"https://example.com/article","title":"Article Title","format":"html"}'
 
 curl -X POST http://127.0.0.1:3456/api/docs/api/search \
   -H 'content-type: application/json' \

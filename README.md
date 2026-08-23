@@ -34,7 +34,7 @@ write stays yours.
 - **Hybrid search** — vector similarity + full-text search reranked by importance, recency, and access frequency
 - **Durable write gate** — only `importance >= 7` persists by default; avoids noise
 - **Memory lifecycle** — extract, capture, merge, consolidate, reflect, prune
-- **Document collections** — index local files (txt/md/html/csv/docx) and web URLs into topic-scoped LanceDB collections with hybrid chunk search
+- **Document collections** — index local files (txt/md/html/csv/docx) and **http/https URLs** into topic-scoped LanceDB collections with hybrid chunk search
 - **Web admin console** — browse, search, create, and edit memories and document collections from a built-in React UI (`/` Memory Console, `/docs` Docs Console)
 - **Agent-ready** — JSON output, `cli-memory call` interface, REST API, bundled agent skill
 
@@ -55,10 +55,10 @@ Set any of these via environment variables or `.env` files (searched in order:
 | `EMBEDDING_MODEL` | `onnx-community/embeddinggemma-300m-ONNX` | Local embedding model id used by the built-in Transformers runtime |
 | `EMBEDDING_MODEL_REVISION` | (auto-detected) | Optional pinned Hugging Face revision; otherwise resolved automatically |
 | `EMBEDDING_CACHE_DIR` | `~/.cache/cli-memory/models` | Cache directory for downloaded local model files |
+| `EMBEDDING_INACTIVITY_TIMEOUT_MS` | `300000` | Idle time (ms) before a long-lived Transformers runtime disposes its model+tokenizer to free memory; `0` keeps it loaded |
 | `MEMORY_DOCS_CHUNK_SIZE` | `1000` | Target character size of doc chunks |
 | `MEMORY_DOCS_CHUNK_OVERLAP` | `100` | Overlap characters between doc chunks |
-| `CLI_MEMORY_BROWSER_PATH` | (auto-detected) | System Chrome/Edge/Chromium/Brave executable used only when a URL needs JavaScript rendering |
-| `CLI_MEMORY_MAX_WEB_BYTES` | `5000000` | Maximum fetched or rendered HTML size accepted for one web document |
+| `CLI_MEMORY_MAX_WEB_BYTES` | `5000000` | Maximum fetched HTML size accepted for one web document |
 | `MEMORY_API_KEY` | (none) | REST API auth key |
 
 Legacy Ollama compatibility remains available. If `EMBEDDING_BACKEND=ollama` is
@@ -101,6 +101,7 @@ cli-memory migrate-schema --topic health
 cli-memory reindex --topic health --mode stale
 cli-memory reflect --topic health --save
 cli-memory doc index ./docs --topic api --replace
+cli-memory doc index https://example.com/guide --topic api   # static HTML URL
 cli-memory doc search "cache invalidation" --topic api --source routes
 cli-memory doc search "cache invalidation" --topic api --full
 cli-memory doc list --topic api
@@ -109,7 +110,7 @@ cli-memory doc collections
 
 ## Document collections
 
-Index local files and search them with the same hybrid (vector + FTS) engine used
+Index local files **and http/https URLs** and search them with the same hybrid (vector + FTS) engine used
 for memories. Each collection is scoped by `topicKey` and stored separately from
 memories in `~/.config/cli-memory/docs-lancedb`.
 
@@ -119,6 +120,7 @@ cli-memory doc index https://example.com/guide --topic api   # static or JavaScr
 cli-memory doc search "cache invalidation" --topic api        # hybrid search with source assembly and sibling chunks
 cli-memory doc search "快取失效" --topic api --limit 5 --source routes
 cli-memory doc search "cache invalidation" --topic api --full # expand matching sources to full indexed files
+cli-memory doc index-content -t news --source url --title Title --stdin # index raw text/stdin content
 cli-memory doc list --topic api                               # per-source chunk counts
 cli-memory doc collections                                    # all collections
 cli-memory doc delete-source --topic api --source ./notes.md  # drop one source
@@ -126,10 +128,26 @@ cli-memory doc delete api                                     # drop the whole c
 ```
 
 Supported local formats: `txt`, `md`, `html`, `csv`, `docx`. HTTP(S) URLs are
-fetched directly; pages with an empty SPA shell fall back to an installed
-Chrome, Edge, Chromium, or Brave browser without downloading one. Re-indexing
-skips unchanged extracted content via content hash; pass `--replace` to force.
-`.doc`/`.xlsx` files are skipped with a conversion hint (LibreOffice / save-as-CSV).
+fetched directly via static HTTP GET; JavaScript-rendered content (SPAs, Cloudflare challenges,
+authenticated pages) is not executed. Re-indexing skips unchanged extracted content via content
+hash; pass `--replace` to force. `.doc`/`.xlsx` files are skipped with a conversion hint
+(LibreOffice / save-as-CSV).
+
+### Dynamic content via MCP Chrome (recommended for SPAs/anti-bot sites)
+
+For JavaScript-heavy pages, Cloudflare-protected sites, or pages behind login, use the agent's
+Chrome MCP to extract content, then index it:
+
+```bash
+# 1. Agent uses Chrome MCP to navigate and extract article text
+# 2. Pipe extracted content to cli-memory
+cat article.txt | cli-memory doc index-content -t news --source "https://example.com/article" --title "Article Title" --stdin
+
+# Or via JSON-RPC (agent tool call)
+cli-memory call index-doc-content '{"topicKey":"news","content":"...extracted article text...","source":"https://example.com/article","title":"Article Title"}'
+```
+
+This keeps the built-in URL indexer simple (static fetch only) while giving agents full browser automation capability via MCP Chrome.
 
 Machine-call equivalents are available under `cli-memory call`:
 

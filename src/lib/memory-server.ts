@@ -14,7 +14,7 @@ export type MemoryService = Pick<typeof memoryService,
   'migrateTopicSchema' | 'reindexTopic'>;
 
 export type DocsService = Pick<typeof docsService,
-  'indexDocs' | 'searchDocs' | 'listDocs' | 'browseDocs' | 'deleteDocs' | 'deleteDocSource' | 'listDocCollections'>;
+'indexDocs' | 'indexDocContent' | 'searchDocs' | 'listDocs' | 'browseDocs' | 'deleteDocs' | 'deleteDocSource' | 'listDocCollections'>;
 
 export type ServerOptions = {
   service?: MemoryService;
@@ -374,6 +374,16 @@ export function createServer(options: ServerOptions = {}) {
     if (!paths || paths.length === 0) invalid('paths must be a non-empty array of strings');
     const replace = validateBoolean(req.body?.replace, 'replace') ?? false;
     res.json(ok(await docs.indexDocs(req.params.topic, paths, { replace })));
+  }));
+  app.post('/api/docs/:topic/index-content', asyncRoute(async (req, res) => {
+    const content = validateString(req.body?.content, 'content', { nonempty: true });
+    if (!content) invalid('content is required');
+    const source = validateString(req.body?.source, 'source') ?? undefined;
+    const title = validateString(req.body?.title, 'title') ?? undefined;
+    const format = validateString(req.body?.format, 'format') ?? undefined;
+    if (format && format !== 'text' && format !== 'html') invalid('format must be text or html');
+    const replace = validateBoolean(req.body?.replace, 'replace') ?? false;
+    res.json(ok(await docs.indexDocContent(req.params.topic, content, { source, title, format: format as 'text' | 'html' | undefined, replace })));
   }));
   app.delete('/api/docs/:topic/source', asyncRoute(async (req, res) => {
     const source = validateString(req.body?.source, 'source', { nonempty: true });

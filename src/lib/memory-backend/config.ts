@@ -72,6 +72,13 @@ export const EMBEDDING_MODEL_REVISION = firstNonEmpty(process.env.EMBEDDING_MODE
 export const EMBEDDING_CACHE_DIR = firstNonEmpty(expandHome(process.env.EMBEDDING_CACHE_DIR))
   ?? path.join(os.homedir(), '.cache', 'cli-memory', 'models');
 
+/** Milliseconds of embedding inactivity before a long-lived transformers runtime
+ * disposes its model+tokenizer to free memory (0 disables). Only relevant for
+ * long-lived processes (serve); short CLI runs exit before it matters. */
+export const EMBEDDING_INACTIVITY_TIMEOUT_MS = firstNonEmpty(process.env.EMBEDDING_INACTIVITY_TIMEOUT_MS)
+  ? parseNonNegativeInt(process.env.EMBEDDING_INACTIVITY_TIMEOUT_MS!, 0)
+  : 5 * 60 * 1000;
+
 export const OLLAMA_BASE_URL = (firstNonEmpty(process.env.OLLAMA_BASE_URL) ?? 'http://127.0.0.1:11434').replace(/\/$/, '');
 
 export const OLLAMA_MODEL = firstNonEmpty(process.env.OLLAMA_EMBEDDING_MODEL, process.env.EMBEDDING_MODEL) ?? DEFAULT_OLLAMA_EMBEDDING_MODEL;
