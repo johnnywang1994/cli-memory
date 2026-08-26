@@ -9,7 +9,8 @@ npm install -g cli-memory
 ## Quick start
 
 ```bash
-# Make sure Ollama is running with an embedding model (e.g. nomic-embed-text)
+# First use will download the default local embedding model if needed.
+# Optional override: export EMBEDDING_MODEL=onnx-community/embeddinggemma-300m-ONNX
 cli-memory store "The user prefers warm water" --topic health --memory-type Preference --importance 8
 cli-memory search "warm water" --topic health
 cli-memory serve  # http://127.0.0.1:3456 — web console + REST API
@@ -22,8 +23,9 @@ LLM agents need durable, searchable long-term memory beyond the chat window.
 accessible via CLI, JSON-RPC (`cli-memory call`), REST API, or a built-in web admin console.
 
 Your memories are stored in a local LanceDB database on your own disk.
-No cloud, no telemetry, no third party — not even for vector embeddings
-(Ollama runs locally). What you write stays yours.
+No cloud, no telemetry, no third party — not even for vector embeddings.
+The default embedding runtime downloads and runs the model locally. What you
+write stays yours.
 
 ## Features
 
@@ -39,7 +41,6 @@ No cloud, no telemetry, no third party — not even for vector embeddings
 ## Requirements
 
 - **Node.js >= 20**
-- **Ollama** running locally with an embedding model (default: `nomic-embed-text`)
 - A writable directory for LanceDB (default: `~/.config/cli-memory/memory-lancedb`)
 
 ## Configuration
@@ -51,17 +52,25 @@ Set any of these via environment variables or `.env` files (searched in order:
 |---|---|---|
 | `MEMORY_LANCEDB_URI` | `~/.config/cli-memory/memory-lancedb` | LanceDB data directory |
 | `MEMORY_DOCS_LANCEDB_URI` | `~/.config/cli-memory/docs-lancedb` | LanceDB directory for document collections |
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama server URL |
-| `OLLAMA_EMBEDDING_MODEL` | `nomic-embed-text` | Embedding model name |
+| `EMBEDDING_MODEL` | `onnx-community/embeddinggemma-300m-ONNX` | Local embedding model id used by the built-in Transformers runtime |
+| `EMBEDDING_MODEL_REVISION` | (auto-detected) | Optional pinned Hugging Face revision; otherwise resolved automatically |
+| `EMBEDDING_CACHE_DIR` | `~/.cache/cli-memory/models` | Cache directory for downloaded local model files |
 | `MEMORY_DOCS_CHUNK_SIZE` | `1000` | Target character size of doc chunks |
 | `MEMORY_DOCS_CHUNK_OVERLAP` | `100` | Overlap characters between doc chunks |
 | `CLI_MEMORY_BROWSER_PATH` | (auto-detected) | System Chrome/Edge/Chromium/Brave executable used only when a URL needs JavaScript rendering |
 | `CLI_MEMORY_MAX_WEB_BYTES` | `5000000` | Maximum fetched or rendered HTML size accepted for one web document |
 | `MEMORY_API_KEY` | (none) | REST API auth key |
 
-Document embeddings always use a fixed multilingual retrieval passage format and
-query embeddings always use the matching multilingual retrieval query format.
-`embeddingVersion` is resolved automatically from the active local model.
+Legacy Ollama compatibility remains available. If `EMBEDDING_BACKEND=ollama` is
+set, or if legacy `OLLAMA_*` variables are present, `cli-memory` uses the
+existing local Ollama embedding path instead of the default Transformers
+runtime.
+
+Document and query embeddings use provider-managed prompt formatting. The
+default EmbeddingGemma model uses its retrieval prompts automatically, while the
+legacy multilingual passage/query contract remains in use for non-EmbeddingGemma
+models. `embeddingVersion` is resolved automatically from the active local
+model identity and runtime settings.
 If a topic still contains legacy or incompatible vectors, `list`, `search`, and
 their `cli-memory call` equivalents include `vectorCompatibility` counts plus a
 `reindexHint` such as `Run: cli-memory reindex --topic health --mode stale`.
@@ -93,6 +102,7 @@ cli-memory reindex --topic health --mode stale
 cli-memory reflect --topic health --save
 cli-memory doc index ./docs --topic api --replace
 cli-memory doc search "cache invalidation" --topic api --source routes
+cli-memory doc search "cache invalidation" --topic api --full
 cli-memory doc list --topic api
 cli-memory doc collections
 ```
@@ -106,8 +116,9 @@ memories in `~/.config/cli-memory/docs-lancedb`.
 ```bash
 cli-memory doc index ./notes.md ./guides/ --topic api        # files or directories
 cli-memory doc index https://example.com/guide --topic api   # static or JavaScript-rendered URL
-cli-memory doc search "cache invalidation" --topic api        # hybrid chunk search
+cli-memory doc search "cache invalidation" --topic api        # hybrid search with source assembly and sibling chunks
 cli-memory doc search "快取失效" --topic api --limit 5 --source routes
+cli-memory doc search "cache invalidation" --topic api --full # expand matching sources to full indexed files
 cli-memory doc list --topic api                               # per-source chunk counts
 cli-memory doc collections                                    # all collections
 cli-memory doc delete-source --topic api --source ./notes.md  # drop one source
@@ -125,6 +136,7 @@ Machine-call equivalents are available under `cli-memory call`:
 ```bash
 cli-memory call index-docs '{"topicKey":"api","paths":["./docs","https://example.com/guide"],"replace":true}'
 cli-memory call search-docs '{"topicKey":"api","query":"cache invalidation","limit":5}'
+cli-memory call search-docs '{"topicKey":"api","query":"cache invalidation","limit":5,"siblings":2,"full":true}'
 cli-memory call list-docs '{"topicKey":"api"}'
 cli-memory call delete-docs '{"topicKey":"api"}'
 ```

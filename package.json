@@ -1,7 +1,7 @@
 {
   "name": "cli-memory",
   "version": "1.1.0",
-  "description": "Local-first, private long-term memory for AI agents. Everything runs on your machine — data never leaves your disk. Backed by LanceDB and Ollama embeddings",
+  "description": "Local-first, private long-term memory for AI agents. Everything runs on your machine — data never leaves your disk. Backed by LanceDB and local embedding models",
   "bin": {
     "cli-memory": "./bin/cli-memory.js"
   },
@@ -47,6 +47,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.2.0",
     "@lancedb/lancedb": "0.31.0",
     "@langchain/core": "1.2.7",
     "@langchain/textsplitters": "1.0.1",

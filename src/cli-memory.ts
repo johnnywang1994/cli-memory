@@ -92,6 +92,8 @@ type MemoryCommandOptions = {
   updatedAfter?: string;
   updatedBefore?: string;
   replace?: boolean;
+  siblings?: number;
+  full?: boolean;
 };
 
 const program = new Command();
@@ -650,11 +652,15 @@ docCommand
   .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
   .option('-l, --limit <number>', 'result limit', parseInteger)
   .option('--source <text>', 'only chunks whose source path contains this text')
+  .option('--siblings <number>', 'include N sibling chunks on each side of matched chunks', parseInteger)
+  .option('--full', 'expand matched sources to their full indexed contents')
   .action(async (query: string, options: MemoryCommandOptions) => {
     const topicKey = requireTopicKey(options.topic);
     const result = await searchDocs(topicKey, query, {
       limit: options.limit,
       source: options.source,
+      siblings: options.siblings,
+      full: options.full,
     });
     printJson({ ok: true, ...result });
   });
@@ -982,6 +988,8 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
     return searchDocs(topicKey, readString(p, 'query', true) as string, {
       limit: readNumber(p, 'limit'),
       source: readString(p, 'source'),
+      siblings: readNumber(p, 'siblings'),
+      full: readBoolean(p, 'full'),
     });
   },
   'list-docs': async (p) => listDocs(requireTopicKey(readString(p, 'topicKey', true))),

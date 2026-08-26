@@ -24,7 +24,7 @@ function loadDocsModules(env = {}) {
   process.env.MEMORY_DOCS_CHUNK_SIZE = '40';
   process.env.MEMORY_DOCS_CHUNK_OVERLAP = '0';
   process.env.OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
-  process.env.OLLAMA_EMBEDDING_MODEL = 'test-embed';
+  process.env.OLLAMA_EMBEDDING_MODEL = env.OLLAMA_EMBEDDING_MODEL ?? 'test-embed';
   process.env.OLLAMA_EMBEDDING_VERSION = env.OLLAMA_EMBEDDING_VERSION ?? 'doc-v1';
   return {
     docsDbDir,
@@ -121,6 +121,64 @@ test('doc collections are isolated by topicKey', async () => {
 
     const alpha = await docs.searchDocs('alpha', 'cache', { limit: 10 });
     assert.ok(alpha.total > 0);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('search assembles matched chunks by source with sibling context by default', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { docs } = loadDocsModules();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-docs-assemble-'));
+    writeFixtureFile(
+      dir,
+      'guide.txt',
+      'alpha setup intro paragraph\n\ncache invalidation target paragraph\n\nomega rollout closing paragraph\n\nappendix unrelated trailing paragraph',
+    );
+
+    await docs.indexDocs('project', [dir]);
+    const searched = await docs.searchDocs('project', 'target paragraph', { limit: 1 });
+    assert.equal(searched.total, 1);
+    assert.equal(searched.sourceTotal, 1);
+    assert.equal(searched.siblings, 1);
+    assert.equal(searched.full, false);
+    assert.equal(searched.sources.length, 1);
+    assert.ok(searched.sources[0].matchedChunkIndexes.length >= 1);
+    const matchedIndex = searched.sources[0].matchedChunkIndexes[0];
+    assert.ok(searched.sources[0].includedChunkIndexes.includes(matchedIndex));
+    assert.ok(searched.sources[0].includedChunkIndexes.every((index) => Math.abs(index - matchedIndex) <= 1));
+    assert.match(searched.sources[0].text, /target paragraph/i);
+    assert.doesNotMatch(searched.sources[0].text, /appendix unrelated trailing paragraph/i);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('search full expands matched sources to the complete indexed file', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { docs } = loadDocsModules();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-docs-full-'));
+    writeFixtureFile(
+      dir,
+      'guide.txt',
+      'alpha setup intro paragraph\n\ncache invalidation target paragraph\n\nomega rollout closing paragraph\n\nappendix unrelated trailing paragraph',
+    );
+
+    await docs.indexDocs('project', [dir]);
+    const searched = await docs.searchDocs('project', 'target paragraph', { limit: 1, full: true });
+    assert.equal(searched.sourceTotal, 1);
+    assert.equal(searched.full, true);
+    assert.deepEqual(searched.sources[0].includedChunkIndexes, [0, 1, 2, 3]);
+    assert.match(searched.sources[0].text, /appendix unrelated trailing paragraph/i);
+    assert.equal(searched.sources[0].totalChunks, 4);
   } finally {
     restoreFetch();
   }
@@ -578,6 +636,53 @@ test('embedding model change forces re-embedding of unchanged sources', async ()
   }
 });
 
+test('same model provenance with changed vector dimension is detected and full reindex rebuilds the docs table', async () => {
+  const dims = [768, 1024];
+  let currentDim = dims[0];
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    if (String(body.model) === 'bge-m3') {
+      return { ok: true, json: { embeddings: [Array.from({ length: currentDim }, (_, index) => (index === 0 ? 1 : 0))] } };
+    }
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const env = { OLLAMA_EMBEDDING_MODEL: 'bge-m3', OLLAMA_EMBEDDING_VERSION: 'stable-bge-version' };
+    const firstLoad = loadDocsModules(env);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-docs-dim-change-'));
+    writeFixtureFile(dir, 'guide.txt', 'How to invalidate the cache after configuration changes.');
+
+    await firstLoad.docs.indexDocs('project', [dir]);
+    const docsDbFirst = require('../bin/lib/document-backend/docs-db');
+    const firstTable = await docsDbFirst.getReadyDocsTable('project');
+    assert.equal(await docsDbFirst.getDocsVectorDimension(firstTable), 768);
+
+    currentDim = dims[1];
+    const secondLoad = loadDocsModules({ ...env, docsDbDir: firstLoad.docsDbDir });
+    const listed = await secondLoad.docs.listDocs('project');
+    assert.deepEqual(listed.vectorCompatibility, {
+      activeEmbedding: { embeddingModel: 'bge-m3', embeddingVersion: 'stable-bge-version' },
+      compatibleCount: 0,
+      incompatibleCount: 3,
+      legacyCount: 0,
+      storedVectorDimension: 768,
+      activeVectorDimension: 1024,
+    });
+
+    const searched = await secondLoad.docs.searchDocs('project', 'invalidate the cache', { limit: 10 });
+    assert.ok(searched.total > 0, 'search should fall back to FTS when vector dims mismatch');
+
+    const rebuilt = await secondLoad.docs.indexDocs('project', [dir]);
+    assert.ok(rebuilt.chunksStored > 0, 'full-source reindex should rebuild the table with the new vector dimension');
+
+    const docsDbSecond = require('../bin/lib/document-backend/docs-db');
+    const rebuiltTable = await docsDbSecond.getReadyDocsTable('project');
+    assert.equal(await docsDbSecond.getDocsVectorDimension(rebuiltTable), 1024);
+  } finally {
+    restoreFetch();
+  }
+});
+
 test('source filter applies before the result limit', async () => {
   const restoreFetch = withFetchStub(async (_url, options) => {
     const body = JSON.parse(String(options.body));
@@ -733,6 +838,8 @@ test('cli exposes doc tools and empty-collection commands return clean JSON', ()
   const searchJson = JSON.parse(search.stdout);
   assert.equal(searchJson.ok, true);
   assert.equal(searchJson.total, 0);
+  assert.equal(searchJson.sourceTotal, 0);
+  assert.deepEqual(searchJson.sources, []);
 
   const list = spawnSync(process.execPath, ['bin/cli-memory.js', 'doc', 'list', '--topic', 'empty'], { cwd: repoRoot, env, encoding: 'utf-8' });
   assert.equal(list.status, 0, list.stderr);

@@ -2,7 +2,9 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import express from 'express';
+import { getEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from './memory-backend/embedding-status';
 import { MEMORY_TYPE_VALUES, type MemoryRecord } from './memory-backend/types';
+import { getActiveEmbeddingRuntime, type ActiveEmbeddingRuntime } from './memory-backend/embedding';
 import * as memoryService from './memory';
 import * as docsService from './docs';
 
@@ -12,11 +14,13 @@ export type MemoryService = Pick<typeof memoryService,
   'migrateTopicSchema' | 'reindexTopic'>;
 
 export type DocsService = Pick<typeof docsService,
-  'indexDocs' | 'searchDocs' | 'listDocs' | 'deleteDocs' | 'deleteDocSource' | 'listDocCollections'>;
+  'indexDocs' | 'searchDocs' | 'listDocs' | 'browseDocs' | 'deleteDocs' | 'deleteDocSource' | 'listDocCollections'>;
 
 export type ServerOptions = {
   service?: MemoryService;
   docsService?: DocsService;
+  embeddingRuntime?: () => Promise<ActiveEmbeddingRuntime>;
+  embeddingStatus?: () => EmbeddingRuntimeStatus;
   apiOnly?: boolean;
   webRoot?: string;
 };
@@ -183,6 +187,8 @@ function allowLowImportance(body: unknown) {
 export function createServer(options: ServerOptions = {}) {
   const service = options.service ?? memoryService;
   const docs = options.docsService ?? docsService;
+  const embeddingRuntime = options.embeddingRuntime ?? getActiveEmbeddingRuntime;
+  const embeddingStatus = options.embeddingStatus ?? getEmbeddingRuntimeStatus;
   const app = express();
   app.use(express.json());
   app.use('/api/', authMiddleware);
@@ -190,6 +196,12 @@ export function createServer(options: ServerOptions = {}) {
   // Management API used by the console.
   app.get('/api/topics', asyncRoute(async (_req, res) => {
     res.json(ok(await service.listTopics()));
+  }));
+  app.get('/api/embedding', asyncRoute(async (_req, res) => {
+    res.json(ok(await embeddingRuntime()));
+  }));
+  app.get('/api/embedding/status', asyncRoute(async (_req, res) => {
+    res.json(ok(embeddingStatus()));
   }));
   app.delete('/api/topics/:topic', asyncRoute(async (req, res) => {
     if (req.query.confirm !== req.params.topic) {
@@ -344,13 +356,18 @@ export function createServer(options: ServerOptions = {}) {
   app.get('/api/docs/:topic/sources', asyncRoute(async (req, res) => {
     res.json(ok(await docs.listDocs(req.params.topic)));
   }));
+  app.get('/api/docs/:topic/browse', asyncRoute(async (req, res) => {
+    res.json(ok(await docs.browseDocs(req.params.topic)));
+  }));
   app.post('/api/docs/:topic/search', asyncRoute(async (req, res) => {
     const query = validateString(req.body?.query, 'query', { nonempty: true });
     if (!query) invalid('query is required');
     const limit = req.body?.limit ?? 10;
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be an integer from 1 to 100');
     const source = validateString(req.body?.source, 'source', { nonempty: true }) ?? undefined;
-    res.json(ok(await docs.searchDocs(req.params.topic, query, { limit, source })));
+    const siblings = validateNumber(req.body?.siblings, 'siblings', 0, 10, true);
+    const full = validateBoolean(req.body?.full, 'full');
+    res.json(ok(await docs.searchDocs(req.params.topic, query, { limit, source, siblings, full })));
   }));
   app.post('/api/docs/:topic/index', asyncRoute(async (req, res) => {
     const paths = validateStringArray(req.body?.paths, 'paths');

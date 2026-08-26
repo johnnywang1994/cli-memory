@@ -32,6 +32,11 @@ Validation and long-term importance policy failures return 400, authentication
 failures return 401, and missing resources/routes return 404. Unknown API paths
 always return JSON; only non-API paths receive the SPA fallback.
 
+The server uses the built-in local Transformers embedding runtime by default,
+with `onnx-community/embeddinggemma-300m-ONNX` as the default model. Legacy
+`OLLAMA_*` configuration or `EMBEDDING_BACKEND=ollama` switches the server to
+the local Ollama compatibility backend.
+
 ## Management API
 
 | Method | Route | Purpose |
@@ -58,9 +63,14 @@ Detail/list records include `id`, `topic`, `topicKey`, `content`, `summary`,
 and `metadata` fields are also present.
 
 List and search responses may also include `vectorCompatibility` and
-`reindexHint` when the topic still has legacy rows or rows embedded with a
-different model/version. If the topic table itself is on an older schema,
-requests fail with a prompt to run `cli-memory migrate-schema --topic <topic>`.
+`reindexHint` when the topic still has legacy rows, rows embedded with a
+different model/version, or a stored vector dimension that differs from the
+active model output. If the topic table itself is on an older schema, requests
+fail with a prompt to run `cli-memory migrate-schema --topic <topic>`.
+
+When a memory topic dimension mismatch is detected, hybrid search continues with
+FTS candidates only and `reindex` rebuilds the topic table under the active
+dimension.
 
 ### Time-based filtering
 
@@ -93,6 +103,7 @@ collection is scoped by `topicKey` and stored in `~/.config/cli-memory/docs-lanc
 |---|---|---|
 | GET | `/api/docs/collections` | All collections with chunk counts |
 | GET | `/api/docs/:topic/sources` | Sources in a collection with chunk counts |
+| GET | `/api/docs/:topic/browse` | Source-group browse view with assembled chunk text |
 | POST | `/api/docs/:topic/search` | Hybrid chunk search (`query`, optional `limit` 1–100, optional `source`) |
 | POST | `/api/docs/:topic/index` | Index files/directories (`paths` array, optional `replace`) |
 | DELETE | `/api/docs/:topic/source` | Delete one source (`source` body field) |
@@ -107,6 +118,12 @@ curl -X POST http://127.0.0.1:3456/api/docs/api/search \
   -H 'content-type: application/json' \
   -d '{"query":"cache invalidation","limit":5}'
 ```
+
+Docs collection list responses may include `vectorCompatibility` when the stored
+vector dimension differs from the active model output. In that state,
+`/api/docs/:topic/search` continues with FTS candidates only and
+`/api/docs/:topic/index` rebuilds the collection when the provided inputs cover
+the full collection.
 
 ## Compatible routes
 

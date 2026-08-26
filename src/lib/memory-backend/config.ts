@@ -3,6 +3,8 @@ import * as path from 'path';
 
 export const TABLE_PREFIX = 'topic_memory_';
 export const DOCS_TABLE_PREFIX = 'doc_chunks_';
+export const DEFAULT_TRANSFORMERS_EMBEDDING_MODEL = 'onnx-community/embeddinggemma-300m-ONNX';
+export const DEFAULT_OLLAMA_EMBEDDING_MODEL = 'nomic-embed-text';
 
 function firstNonEmpty(...values: Array<string | undefined>) {
   for (const value of values) {
@@ -42,8 +44,36 @@ export const DOCS_DB_URI = firstNonEmpty(expandHome(process.env.MEMORY_DOCS_LANC
 export const DOCS_CHUNK_SIZE = parsePositiveInt(process.env.MEMORY_DOCS_CHUNK_SIZE, 1000);
 export const DOCS_CHUNK_OVERLAP = parseNonNegativeInt(process.env.MEMORY_DOCS_CHUNK_OVERLAP, 100);
 
+export type EmbeddingBackend = 'transformers' | 'ollama';
+
+function parseEmbeddingBackend(value: string | undefined): EmbeddingBackend | undefined {
+  if (value === 'transformers' || value === 'ollama') {
+    return value;
+  }
+  return undefined;
+}
+
+function hasLegacyOllamaConfiguration(): boolean {
+  return Boolean(firstNonEmpty(
+    process.env.OLLAMA_BASE_URL,
+    process.env.OLLAMA_EMBEDDING_MODEL,
+    process.env.OLLAMA_EMBEDDING_VERSION,
+  ));
+}
+
+export const EMBEDDING_BACKEND = parseEmbeddingBackend(firstNonEmpty(process.env.EMBEDDING_BACKEND))
+  ?? (hasLegacyOllamaConfiguration() ? 'ollama' : 'transformers');
+
+export const EMBEDDING_MODEL = EMBEDDING_BACKEND === 'transformers'
+  ? firstNonEmpty(process.env.EMBEDDING_MODEL) ?? DEFAULT_TRANSFORMERS_EMBEDDING_MODEL
+  : firstNonEmpty(process.env.OLLAMA_EMBEDDING_MODEL, process.env.EMBEDDING_MODEL) ?? DEFAULT_OLLAMA_EMBEDDING_MODEL;
+
+export const EMBEDDING_MODEL_REVISION = firstNonEmpty(process.env.EMBEDDING_MODEL_REVISION);
+export const EMBEDDING_CACHE_DIR = firstNonEmpty(expandHome(process.env.EMBEDDING_CACHE_DIR))
+  ?? path.join(os.homedir(), '.cache', 'cli-memory', 'models');
+
 export const OLLAMA_BASE_URL = (firstNonEmpty(process.env.OLLAMA_BASE_URL) ?? 'http://127.0.0.1:11434').replace(/\/$/, '');
 
-export const OLLAMA_MODEL = firstNonEmpty(process.env.OLLAMA_EMBEDDING_MODEL) ?? 'nomic-embed-text';
+export const OLLAMA_MODEL = firstNonEmpty(process.env.OLLAMA_EMBEDDING_MODEL, process.env.EMBEDDING_MODEL) ?? DEFAULT_OLLAMA_EMBEDDING_MODEL;
 
 export const OLLAMA_EMBEDDING_VERSION = firstNonEmpty(process.env.OLLAMA_EMBEDDING_VERSION);

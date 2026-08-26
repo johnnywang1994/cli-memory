@@ -1,17 +1,31 @@
-import { buildQueryEmbeddingText } from '../memory-backend/embedding';
-import { embed } from '../memory-backend/ollama';
-import { DOC_CHUNK_COLUMNS, getReadyDocsTable, toDocChunkRecord, type DocChunkRecord } from './docs-db';
+import { buildQueryEmbeddingText, embed, getActiveEmbeddingDimension } from '../memory-backend/embedding';
+import { DOC_CHUNK_COLUMNS, escapeSqlString, getDocsVectorDimension, getReadyDocsTable, toDocChunkRecord, type DocChunkRecord } from './docs-db';
+
+export type DocSourceMatch = {
+  source: string;
+  matchedChunkIndexes: number[];
+  includedChunkIndexes: number[];
+  totalChunks: number;
+  chunks: DocChunkRecord[];
+  text: string;
+};
 
 export type SearchDocsResult = {
   topicKey: string;
   query: string;
   total: number;
+  sourceTotal: number;
+  siblings: number;
+  full: boolean;
   chunks: DocChunkRecord[];
+  sources: DocSourceMatch[];
 };
 
 export type SearchDocsOptions = {
   limit?: number;
   source?: string;
+  siblings?: number;
+  full?: boolean;
 };
 
 export async function searchDocs(topicKey: string, query: string, options: SearchDocsOptions = {}): Promise<SearchDocsResult> {
@@ -23,24 +37,30 @@ export async function searchDocs(topicKey: string, query: string, options: Searc
 
   const table = await getReadyDocsTable(normalizedTopicKey);
   if (!table) {
-    return { topicKey: normalizedTopicKey, query: normalizedQuery, total: 0, chunks: [] };
+    return { topicKey: normalizedTopicKey, query: normalizedQuery, total: 0, sourceTotal: 0, siblings: clampSiblings(options.siblings), full: options.full === true, chunks: [], sources: [] };
   }
 
   const limit = Math.max(1, Math.floor(options.limit ?? 10));
+  const siblings = clampSiblings(options.siblings);
+  const full = options.full === true;
   const baseCandidates = Math.max(limit * 3, limit);
   const candidateLimit = Math.min(500, Math.max(baseCandidates, options.source ? 100 : 50));
-  const queryVector = await embed(buildQueryEmbeddingText(normalizedQuery));
-  const [vectorRows, ftsRows] = await Promise.all([
-    table.vectorSearch(queryVector)
+  const [storedVectorDimension, activeVectorDimension] = await Promise.all([
+    getDocsVectorDimension(table),
+    getActiveEmbeddingDimension(),
+  ]);
+  const ftsPromise = table.search(normalizedQuery, 'fts', 'text')
+    .limit(candidateLimit)
+    .select([...DOC_CHUNK_COLUMNS, '_score'] as unknown as string[])
+    .toArray();
+  const vectorPromise = storedVectorDimension !== null && storedVectorDimension !== activeVectorDimension
+    ? Promise.resolve([] as Record<string, unknown>[])
+    : embed(buildQueryEmbeddingText(normalizedQuery)).then((queryVector) => table.vectorSearch(queryVector)
       .column('vector')
       .limit(candidateLimit)
       .select([...DOC_CHUNK_COLUMNS, '_distance'] as unknown as string[])
-      .toArray(),
-    table.search(normalizedQuery, 'fts', 'text')
-      .limit(candidateLimit)
-      .select([...DOC_CHUNK_COLUMNS, '_score'] as unknown as string[])
-      .toArray(),
-  ]) as [Record<string, unknown>[], Record<string, unknown>[]];
+      .toArray());
+  const [vectorRows, ftsRows] = await Promise.all([vectorPromise, ftsPromise]) as [Record<string, unknown>[], Record<string, unknown>[]];
 
   const sourceFiltered = (rows: Record<string, unknown>[]) => {
     if (!options.source) {
@@ -51,8 +71,9 @@ export async function searchDocs(topicKey: string, query: string, options: Searc
   };
 
   const chunks = mergeChunks(sourceFiltered(vectorRows), sourceFiltered(ftsRows), limit);
+  const sources = await assembleSources(table, chunks, { siblings, full });
 
-  return { topicKey: normalizedTopicKey, query: normalizedQuery, total: chunks.length, chunks };
+  return { topicKey: normalizedTopicKey, query: normalizedQuery, total: chunks.length, sourceTotal: sources.length, siblings, full, chunks, sources };
 }
 
 function mergeChunks(vectorRows: Record<string, unknown>[], ftsRows: Record<string, unknown>[], limit: number): DocChunkRecord[] {
@@ -92,4 +113,63 @@ function requireTopicKey(topicKey?: string | null): string {
     throw new Error('topicKey is required. Pass --topic <topicKey>.');
   }
   return normalizedTopicKey;
+}
+
+function clampSiblings(value?: number): number {
+  if (value === undefined) {
+    return 1;
+  }
+  if (!Number.isFinite(value)) {
+    return 1;
+  }
+  return Math.max(0, Math.min(10, Math.floor(value)));
+}
+
+async function assembleSources(
+  table: NonNullable<Awaited<ReturnType<typeof getReadyDocsTable>>>,
+  chunks: DocChunkRecord[],
+  options: { siblings: number; full: boolean },
+): Promise<DocSourceMatch[]> {
+  const matchesBySource = new Map<string, number[]>();
+  for (const chunk of chunks) {
+    const current = matchesBySource.get(chunk.source) ?? [];
+    current.push(chunk.chunkIndex);
+    matchesBySource.set(chunk.source, current);
+  }
+
+  const results: DocSourceMatch[] = [];
+  for (const [source, matchedChunkIndexes] of matchesBySource.entries()) {
+    const sourceRows = await table
+      .query()
+      .where(`source = '${escapeSqlString(source)}'`)
+      .select(DOC_CHUNK_COLUMNS as unknown as string[])
+      .toArray();
+    const sourceChunks = sourceRows
+      .map((row) => toDocChunkRecord(row as Record<string, unknown>))
+      .sort((left, right) => left.chunkIndex - right.chunkIndex);
+    const includedChunks = options.full ? sourceChunks : sliceSiblingChunks(sourceChunks, matchedChunkIndexes, options.siblings);
+    results.push({
+      source,
+      matchedChunkIndexes: [...new Set(matchedChunkIndexes)].sort((left, right) => left - right),
+      includedChunkIndexes: includedChunks.map((chunk) => chunk.chunkIndex),
+      totalChunks: sourceChunks.length,
+      chunks: includedChunks,
+      text: includedChunks.map((chunk) => chunk.text).join('\n\n'),
+    });
+  }
+  return results;
+}
+
+function sliceSiblingChunks(chunks: DocChunkRecord[], matchedChunkIndexes: number[], siblings: number): DocChunkRecord[] {
+  const matched = new Set(matchedChunkIndexes);
+  const included = new Set<number>();
+  for (const chunk of chunks) {
+    if (!matched.has(chunk.chunkIndex)) {
+      continue;
+    }
+    for (let index = chunk.chunkIndex - siblings; index <= chunk.chunkIndex + siblings; index += 1) {
+      included.add(index);
+    }
+  }
+  return chunks.filter((chunk) => included.has(chunk.chunkIndex));
 }

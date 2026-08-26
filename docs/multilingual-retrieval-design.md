@@ -17,17 +17,17 @@ This should work because the embedding stack is intentionally configured for mul
 
 - Treating source code as the main memory payload
 - Adding source-code similarity heuristics
-- Adding non-Ollama embedding providers in the same change
 - Automatically guessing that old vectors are still compatible
 
 ### Retrieval Contract
 
-`cli-memory` now uses one fixed multilingual retrieval format:
+`cli-memory` uses one internal retrieval contract per active embedding backend.
+For non-EmbeddingGemma models the default contract remains:
 
 - document embeddings: `passage: <searchable memory text>`
 - query embeddings: `query: <user query>`
 
-This contract is no longer configurable.
+EmbeddingGemma-family models use their retrieval prompts internally instead.
 
 ### Provenance
 
@@ -55,15 +55,15 @@ passage: The API returns 401 when the token expires.
 
 Every newly generated vector must store:
 
-- `embeddingModel`: configured Ollama model name
+- `embeddingModel`: active embedding model identifier
 - `embeddingVersion`: immutable identity for the actual local model build
 
 `embeddingVersion` must not rely on a mutable alias alone such as `nomic-embed-text`.
 
 Recommended resolution order:
 
-1. Ollama model digest if available
-2. Stable hash of canonicalized Ollama model metadata as fallback
+1. Resolved model revision or digest if available
+2. Stable hash of canonicalized local model metadata and runtime settings as fallback
 
 ### Search Compatibility Rules
 
@@ -153,11 +153,13 @@ Imports should remain logical imports:
 
 ### Config
 
-Supported embedding configuration is now:
+Supported embedding configuration is now centered on:
 
-- `OLLAMA_EMBEDDING_MODEL`
+- `EMBEDDING_MODEL`
 
-`embeddingVersion` is derived automatically from the active local model metadata.
+Legacy `OLLAMA_*` configuration remains supported through the Ollama
+compatibility backend. `embeddingVersion` is derived automatically from the
+active local model metadata and runtime settings.
 
 ### Minimal File Plan
 

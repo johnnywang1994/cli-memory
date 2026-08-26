@@ -15,8 +15,7 @@ The installed binary is `cli-memory`.
 ## Requirements
 
 - Node.js
-- A local Ollama service
-- An embedding model such as `nomic-embed-text`
+- Local disk space for the default embedding model cache
 - A writable LanceDB data directory
 
 ## Configuration
@@ -35,15 +34,22 @@ The CLI scans these locations at startup in reverse order so that project-level
 settings override user defaults. Existing shell variables always win.
 
 - `MEMORY_LANCEDB_URI`: LanceDB directory; defaults to `~/.config/cli-memory/memory-lancedb`.
-- `OLLAMA_BASE_URL`: defaults to `http://127.0.0.1:11434`.
-- `OLLAMA_EMBEDDING_MODEL`: defaults to `nomic-embed-text`.
+- `EMBEDDING_MODEL`: defaults to `onnx-community/embeddinggemma-300m-ONNX`.
+- `EMBEDDING_MODEL_REVISION`: optional pinned Hugging Face revision; otherwise resolved automatically.
+- `EMBEDDING_CACHE_DIR`: defaults to `~/.cache/cli-memory/models`.
 - `MEMORY_API_KEY`: when set, REST requests require `Authorization: Bearer <key>`.
 
-Embedding text formatting is fixed: documents are embedded as multilingual
-retrieval passages and queries are embedded as multilingual retrieval queries.
-`embeddingVersion` is derived automatically from the active local model.
+`cli-memory` uses the built-in local Transformers runtime by default. If
+`EMBEDDING_BACKEND=ollama` is set, or if legacy `OLLAMA_*` variables are
+present, the embedding backend switches to the local Ollama compatibility path.
+
+Embedding text formatting is provider-managed. The default EmbeddingGemma model
+uses its retrieval prompts automatically, while non-EmbeddingGemma models keep
+the multilingual passage/query contract. `embeddingVersion` is derived
+automatically from the active local model identity and runtime settings.
 When `list`, `search`, or their machine-call equivalents see legacy rows
-(missing provenance) or rows from another model/version, the JSON response
+(missing provenance), rows from another model/version, or a table whose stored
+vector dimension differs from the active model output, the JSON response
 includes `vectorCompatibility` counts and a `reindexHint` like
 `Run: cli-memory reindex --topic <topic> --mode stale`.
 If a topic table itself is on an older schema or has incompatible column types,
@@ -124,7 +130,7 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - `reindex --topic <topicKey> [--mode stale|all] [--limit N] [--offset N]`
 - `prune --topic <topicKey> [--max-importance N] [--max-age-days N] [--max-access-count N] [--memory-types <csv>] [--exclude-memory-types <csv>] [--apply]`
 - `doc index <paths-or-urls...> --topic <topicKey> [--replace]`
-- `doc search <query> --topic <topicKey> [--limit N] [--source <text>]`
+- `doc search <query> --topic <topicKey> [--limit N] [--source <text>] [--siblings N] [--full]`
 - `doc list --topic <topicKey>`
 - `doc collections`
 - `doc delete-source --topic <topicKey> --source <path>`
@@ -138,12 +144,12 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - `extract` previews neutral sentence-level candidates. `capture` requires an explicit memory type and importance before writing them.
 - `export` and `import` support backup, restore, and topic migration.
 - `migrate-schema` checks a topic against the latest required schema and applies any needed table repair or additive field migration.
-- `reindex` rebuilds vectors and embedding provenance under the active model/version without changing lifecycle fields.
+- `reindex` rebuilds vectors and embedding provenance under the active model/version without changing lifecycle fields; when a memory topic dimension mismatch is detected, the topic table is rebuilt.
 - `prune` and `consolidate` are dry runs unless `--apply` is supplied.
 - Search supports `fts`, `vector`, and `hybrid`; `retrieve-context` performs anchor and follow-up retrieval.
-- `list` and `search` may return `vectorCompatibility` and `reindexHint` when a topic contains legacy or incompatible vectors.
+- `list` and `search` may return `vectorCompatibility` and `reindexHint` when a topic contains legacy or incompatible vectors, or when a table's stored vector dimension differs from the active model output.
 - `list` and `search` accept `--created-after`, `--created-before`, `--updated-after`, and `--updated-before` with ISO 8601 timestamps for time-window filtering. The same parameters are available in `call list-memories` and `call search-memories`.
-- `doc` commands index local files (txt/md/html/csv/docx), directories, and HTTP(S) URLs into topic-scoped LanceDB collections stored separately from memories. URLs use direct fetch first and only use an installed Chromium-family browser for empty SPA shells (`CLI_MEMORY_BROWSER_PATH` can select it); no browser is downloaded. Unchanged extracted content is skipped via content hash unless `--replace` is passed. Legacy `.doc`/`.xlsx` files are skipped with conversion hints. Machine-call equivalents: `index-docs`, `search-docs`, `list-docs`, `delete-docs`.
+- `doc` commands index local files (txt/md/html/csv/docx), directories, and HTTP(S) URLs into topic-scoped LanceDB collections stored separately from memories. `doc search` preserves the top matched chunks and also assembles them by `source`, ordered by `chunkIndex`, with `--siblings` context on each side by default. Use `--full` when an agent needs the complete indexed contents of every matched source. URLs use direct fetch first and only use an installed Chromium-family browser for empty SPA shells (`CLI_MEMORY_BROWSER_PATH` can select it); no browser is downloaded. Unchanged extracted content is skipped via content hash unless `--replace` is passed. Legacy `.doc`/`.xlsx` files are skipped with conversion hints. When a doc collection vector dimension differs from the active model output, search continues through FTS candidates and full-collection indexing rebuilds the table under the active dimension. Machine-call equivalents: `index-docs`, `search-docs`, `list-docs`, `delete-docs`.
 - `tools` and `call` provide discovery and JSON invocation for agent automation.
 - `store`, `update`, `extract`, `capture`, `call`, and `import` support pipe-based workflows through `--stdin` where applicable.
 
@@ -152,3 +158,4 @@ See [memory-server.md](memory-server.md) for the REST API.
 ## Design notes
 
 - [Multilingual retrieval design](multilingual-retrieval-design.md)
+- [Embedding dimension behavior](embedding-dimension-behavior.md)

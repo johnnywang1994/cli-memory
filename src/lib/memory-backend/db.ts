@@ -151,6 +151,21 @@ export async function getMemoryById(topicKey: string, id: string): Promise<Memor
   return rows.length > 0 ? toMemoryRecord(rows[0] as Record<string, unknown>) : null;
 }
 
+export async function getTopicVectorDimension(table: lancedb.Table): Promise<number | null> {
+  const rows = await table.query().select(['vector'] as string[]).limit(1).toArray();
+  const vector = rows[0]?.vector;
+  if (Array.isArray(vector)) {
+    return vector.length;
+  }
+  if (vector && typeof vector === 'object' && 'length' in vector && typeof vector.length === 'number') {
+    return vector.length;
+  }
+  if (ArrayBuffer.isView(vector) && 'length' in vector && typeof vector.length === 'number') {
+    return vector.length;
+  }
+  return null;
+}
+
 export function escapeSqlString(value: string): string {
   return value.replace(/'/g, "''");
 }

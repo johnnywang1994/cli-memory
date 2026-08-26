@@ -3,7 +3,7 @@ import { OLLAMA_BASE_URL, OLLAMA_MODEL } from './config';
 
 export const ollamaClient = new Ollama({ host: OLLAMA_BASE_URL });
 
-export async function embed(text: string): Promise<number[]> {
+export async function embedWithOllama(text: string): Promise<number[]> {
   let modernStatus = 'n/a';
   let modernBody = 'n/a';
   try {
@@ -31,7 +31,11 @@ export async function embed(text: string): Promise<number[]> {
   }
 }
 
-function describeOllamaError(error: unknown): { status: string; body: string } {
+export async function embed(text: string): Promise<number[]> {
+  return embedWithOllama(text);
+}
+
+export function describeOllamaError(error: unknown): { status: string; body: string } {
   const status = error && typeof error === 'object' && 'status_code' in error
     ? String((error as { status_code: unknown }).status_code)
     : 'n/a';

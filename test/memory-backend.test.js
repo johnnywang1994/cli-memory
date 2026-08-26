@@ -20,15 +20,28 @@ function loadModules(env = {}) {
   clearBackendModules();
   const dbDir = env.dbDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-db-'));
   process.env.MEMORY_LANCEDB_URI = dbDir;
-  process.env.OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
-  process.env.OLLAMA_EMBEDDING_MODEL = env.OLLAMA_EMBEDDING_MODEL ?? 'test-embed';
-  if (env.OLLAMA_EMBEDDING_VERSION === undefined) {
+  if (env.disableOllama) {
+    delete process.env.OLLAMA_BASE_URL;
+    delete process.env.OLLAMA_EMBEDDING_MODEL;
     delete process.env.OLLAMA_EMBEDDING_VERSION;
   } else {
-    process.env.OLLAMA_EMBEDDING_VERSION = env.OLLAMA_EMBEDDING_VERSION;
+    process.env.OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
+    process.env.OLLAMA_EMBEDDING_MODEL = env.OLLAMA_EMBEDDING_MODEL ?? 'test-embed';
+    if (env.OLLAMA_EMBEDDING_VERSION === undefined) {
+      delete process.env.OLLAMA_EMBEDDING_VERSION;
+    } else {
+      process.env.OLLAMA_EMBEDDING_VERSION = env.OLLAMA_EMBEDDING_VERSION;
+    }
   }
+  if (env.EMBEDDING_BACKEND === undefined) delete process.env.EMBEDDING_BACKEND;
+  else process.env.EMBEDDING_BACKEND = env.EMBEDDING_BACKEND;
+  if (env.EMBEDDING_MODEL === undefined) delete process.env.EMBEDDING_MODEL;
+  else process.env.EMBEDDING_MODEL = env.EMBEDDING_MODEL;
+  if (env.EMBEDDING_MODEL_REVISION === undefined) delete process.env.EMBEDDING_MODEL_REVISION;
+  else process.env.EMBEDDING_MODEL_REVISION = env.EMBEDDING_MODEL_REVISION;
   return {
     dbDir,
+    config: require('../bin/lib/memory-backend/config'),
     embedding: require('../bin/lib/memory-backend/embedding'),
     db: require('../bin/lib/memory-backend/db'),
     memory: require('../bin/lib/memory'),
@@ -116,6 +129,47 @@ test('stored memories persist model/version provenance and export/DTOs expose it
   }
 });
 
+test('default embedding backend uses local transformers with embeddinggemma prompts and auto versioning', async () => {
+  const originalModule = global.__cliMemoryTransformersModule;
+  global.__cliMemoryTransformersModule = {
+    env: {},
+    AutoTokenizer: {
+      from_pretrained: async () => async (texts) => ({ texts }),
+    },
+    AutoModel: {
+      from_pretrained: async () => async (inputs) => ({
+        sentence_embedding: {
+          dims: [inputs.texts.length, 3],
+          data: Float32Array.from(inputs.texts.flatMap((_text, index) => [index + 1, 2, 3])),
+        },
+      }),
+    },
+  };
+  const restoreFetch = withFetchStub(async (url) => {
+    if (url === 'https://huggingface.co/api/models/onnx-community/embeddinggemma-300m-ONNX') {
+      return { ok: true, json: { sha: 'hf-commit-sha' } };
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  try {
+    const loaded = loadModules({ disableOllama: true });
+    assert.equal(loaded.config.EMBEDDING_BACKEND, 'transformers');
+    assert.equal(loaded.config.EMBEDDING_MODEL, 'onnx-community/embeddinggemma-300m-ONNX');
+    assert.equal(loaded.embedding.buildQueryEmbeddingText('hello'), 'task: search result | query: hello');
+    assert.equal(
+      loaded.embedding.buildDocChunkEmbeddingText({ text: 'world', title: 'Doc title' }),
+      'title: Doc title | text: world',
+    );
+    const active = await loaded.embedding.getActiveEmbeddingTuple();
+    assert.equal(active.embeddingModel, 'onnx-community/embeddinggemma-300m-ONNX');
+    assert.match(active.embeddingVersion, /^[a-f0-9]{64}$/);
+    assert.equal(await loaded.embedding.getActiveEmbeddingDimension(), 3);
+  } finally {
+    restoreFetch();
+    global.__cliMemoryTransformersModule = originalModule;
+  }
+});
+
 test('vector search only uses compatible provenance while hybrid still returns incompatible and legacy rows', async () => {
   const restoreFetch = withFetchStub(async (_url, options) => {
     const body = JSON.parse(String(options.body));
@@ -158,6 +212,8 @@ test('vector search only uses compatible provenance while hybrid still returns i
       compatibleCount: 1,
       incompatibleCount: 1,
       legacyCount: 1,
+      storedVectorDimension: 2,
+      activeVectorDimension: 2,
     });
     assert.equal(listed.reindexHint, 'Run: cli-memory reindex --topic project --mode stale');
 
@@ -170,6 +226,8 @@ test('vector search only uses compatible provenance while hybrid still returns i
       compatibleCount: 1,
       incompatibleCount: 1,
       legacyCount: 1,
+      storedVectorDimension: 2,
+      activeVectorDimension: 2,
     });
     assert.equal(vector.reindexHint, 'Run: cli-memory reindex --topic project --mode stale');
 
@@ -306,7 +364,73 @@ test('reindex mode all refreshes already-compatible rows under the active embedd
   }
 });
 
+test('memory topics detect vector dimension drift, fall back to FTS for hybrid search, and rebuild on reindex', async () => {
+  let currentDim = 2;
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    if (String(body.model) === 'bge-m3') {
+      return { ok: true, json: { embeddings: [Array.from({ length: currentDim }, (_, index) => (index === 0 ? 1 : 0))] } };
+    }
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const env = { OLLAMA_EMBEDDING_MODEL: 'bge-m3', OLLAMA_EMBEDDING_VERSION: 'stable-bge-version' };
+    const first = loadModules(env);
+    const stored = await first.memory.storeMemory('project', {
+      content: 'How to invalidate the cache after configuration changes.',
+      memoryType: 'Decision',
+      importance: 8,
+      tags: ['cache'],
+    });
+    const firstTable = await first.db.getReadyTopicTable('project');
+    assert.equal(await first.db.getTopicVectorDimension(firstTable), 2);
+
+    currentDim = 3;
+    const second = loadModules({ ...env, dbDir: first.dbDir });
+    const listed = await second.memory.listMemories('project', { limit: 10, touch: false });
+    assert.deepEqual(listed.vectorCompatibility, {
+      activeEmbedding: { embeddingModel: 'bge-m3', embeddingVersion: 'stable-bge-version' },
+      compatibleCount: 0,
+      incompatibleCount: 1,
+      legacyCount: 0,
+      storedVectorDimension: 2,
+      activeVectorDimension: 3,
+    });
+
+    const hybrid = await second.memory.searchMemories('project', 'invalidate the cache', { mode: 'hybrid', limit: 10, touch: false });
+    assert.equal(hybrid.vectorCandidates, 0);
+    assert.ok(hybrid.ftsCandidates >= 1);
+    assert.equal(hybrid.memories[0]?.id, stored.id);
+
+    await assert.rejects(
+      second.memory.storeMemory('project', {
+        content: 'Another cache note.',
+        memoryType: 'Decision',
+        importance: 8,
+      }),
+      /uses vector dim 2 but active model emits 3/i,
+    );
+
+    const rebuilt = await second.memory.reindexTopic('project', { mode: 'stale', limit: 10, offset: 0 });
+    assert.equal(rebuilt.reindexed, 1);
+
+    const rebuiltTable = await second.db.getReadyTopicTable('project');
+    assert.equal(await second.db.getTopicVectorDimension(rebuiltTable), 3);
+
+    const after = await second.memory.searchMemories('project', 'invalidate the cache', { mode: 'hybrid', limit: 10, touch: false });
+    assert.ok(after.vectorCandidates >= 1);
+    assert.equal(after.memories[0]?.id, stored.id);
+  } finally {
+    restoreFetch();
+  }
+});
+
 test('legacy schema requires explicit migration instead of mutating on read', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
   const { dbDir } = loadModules({ OLLAMA_EMBEDDING_VERSION: 'schema-v1' });
   const lancedb = require('@lancedb/lancedb');
   const db = await lancedb.connect(dbDir);
@@ -352,9 +476,17 @@ test('legacy schema requires explicit migration instead of mutating on read', as
   const listed = await loaded.memory.listMemories(topicKey, { limit: 10, touch: false });
   assert.equal(listed.memories[0]?.embeddingModel, 'old-model');
   assert.equal(listed.memories[0]?.embeddingVersion, 'old-version');
+  } finally {
+    restoreFetch();
+  }
 });
 
 test('missing latest schema fields also require explicit migration', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
   const { dbDir } = loadModules({ OLLAMA_EMBEDDING_VERSION: 'schema-v2' });
   const lancedb = require('@lancedb/lancedb');
   const db = await lancedb.connect(dbDir);
@@ -397,6 +529,9 @@ test('missing latest schema fields also require explicit migration', async () =>
   const listed = await loaded.memory.listMemories(topicKey, { limit: 10, touch: false });
   assert.equal(listed.memories[0]?.embeddingModel, null);
   assert.equal(listed.memories[0]?.embeddingVersion, null);
+  } finally {
+    restoreFetch();
+  }
 });
 
 test('fixed multilingual retrieval formatting supports cross-lingual vector retrieval when the model maps equivalent texts together', async () => {

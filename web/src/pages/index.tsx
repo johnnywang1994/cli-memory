@@ -1,6 +1,6 @@
 import { FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ApiError, api, Memory, MemoryInput, MemoryListResult, MemorySearchResult, VectorCompatibility, setApiKey, Topic } from '../api';
+import { ApiError, api, EmbeddingRuntime, EmbeddingStatus, Memory, MemoryInput, MemoryListResult, MemorySearchResult, VectorCompatibility, setApiKey, Topic } from '../api';
 import { MemoryForm } from '../components/MemoryForm';
 import { KeyScreen } from '../components/KeyScreen';
 
@@ -21,6 +21,8 @@ export default function MemoryPage() {
   const [reindexHint, setReindexHint] = useState('');
   const [schemaMigrationRequired, setSchemaMigrationRequired] = useState(false);
   const [maintenanceLoading, setMaintenanceLoading] = useState(false);
+  const [embeddingRuntime, setEmbeddingRuntime] = useState<EmbeddingRuntime>();
+  const [embeddingStatus, setEmbeddingStatus] = useState<EmbeddingStatus>();
   const requestRef = useRef<{ sequence: number; controller?: AbortController }>({ sequence: 0 });
   const dialogRef = useRef<HTMLElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
@@ -64,6 +66,37 @@ export default function MemoryPage() {
   useEffect(() => { void loadTopics(); }, [loadTopics]);
   useEffect(() => { setSelected(undefined); setQuery(''); setVectorCompatibility(undefined); setReindexHint(''); setSchemaMigrationRequired(false); void loadRows(0); }, [topic, loadRows]);
   useEffect(() => () => requestRef.current.controller?.abort(), []);
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const refreshStatus = async () => {
+      try {
+        const status = await api.embeddingStatus();
+        if (!active) return;
+        setEmbeddingStatus(status);
+        if (status.state !== 'loading' && timer) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      } catch (e) {
+        if (active && e instanceof ApiError && e.status === 401) handleError(e);
+      }
+    };
+    void refreshStatus();
+    timer = setInterval(() => { void refreshStatus(); }, 1000);
+    void api.embedding().then((runtime) => {
+      if (!active) return;
+      setEmbeddingRuntime(runtime);
+      setEmbeddingStatus({ state: 'ready', backend: runtime.backend, embeddingModel: runtime.embeddingModel, phase: 'ready', message: `Embedding runtime ready: ${runtime.embeddingModel} (${runtime.dimension}d).`, updatedAt: new Date().toISOString(), progress: 1 });
+      if (timer) clearInterval(timer);
+    }).catch((e) => {
+      if (active && e instanceof ApiError && e.status === 401) handleError(e);
+    });
+    return () => {
+      active = false;
+      if (timer) clearInterval(timer);
+    };
+  }, [handleError]);
 
   const closeDialog = useCallback(() => { setSelected(undefined); setFormMode(null); }, []);
   const openDialog = (action: () => void) => { openerRef.current = document.activeElement as HTMLElement | null; action(); };
@@ -116,11 +149,17 @@ export default function MemoryPage() {
   };
   const reindexTopic = async () => {
     if (!topic) return;
+    const targetTopic = topic;
     setMaintenanceLoading(true);
     setError('');
     try {
-      await api.reindex(topic, 'stale');
-      await loadRows(0, topic);
+      for (let batch = 0; batch < 1000; batch += 1) {
+        const result = await api.reindex(targetTopic, 'stale');
+        if (result.reindexed === 0 || result.total <= result.reindexed) {
+          break;
+        }
+      }
+      await loadRows(0, targetTopic);
     } catch (e) {
       handleError(e);
     } finally {
@@ -157,6 +196,7 @@ export default function MemoryPage() {
   return <div className="shell">
     <aside>
       <header><div className="mark">M</div><div><span className="eyebrow">Local index</span><h1>Memory Console</h1></div></header>
+      <EmbeddingCard runtime={embeddingRuntime} status={embeddingStatus} />
       <Link className="quiet view-switch" to="/docs">Docs console →</Link>
       <button className="new" onClick={() => openDialog(() => setFormMode('create'))}>＋ New memory</button>
       <nav aria-label="Topics"><span className="nav-label">Topics · {topics.length}</span>{topics.map((item) => <button key={item.topicKey} className={topic === item.topicKey ? 'active' : ''} onClick={() => { requestRef.current.controller?.abort(); requestRef.current.sequence += 1; setTopic(item.topicKey); }}><span>{item.topicKey}</span><b>{item.memoryCount}</b></button>)}</nav>
@@ -186,6 +226,11 @@ export default function MemoryPage() {
       {formMode ? <><MemoryForm memory={formMode === 'edit' ? selected : undefined} onSubmit={save} onCancel={closeDialog} />{formMode === 'create' && <label className="topic-target">Topic<input value={newTopic} onChange={(e) => setNewTopic(e.target.value)} placeholder={topic || 'new topic name'} /><span>Leave blank to use the selected topic.</span></label>}</> : selected && <Detail memory={selected} onClose={closeDialog} onEdit={() => setFormMode('edit')} onDelete={() => void removeMemory()} />}
     </section></div>}
   </div>;
+}
+
+function EmbeddingCard({ runtime, status }: { runtime?: EmbeddingRuntime; status?: EmbeddingStatus }) {
+  if (!runtime && !status) return null;
+  return <div className="runtime-card"><span className="eyebrow">Embedding</span><strong>{runtime?.backend ?? status?.backend}</strong><span>{runtime?.embeddingModel ?? status?.embeddingModel}</span>{runtime ? <small>{runtime.dimension}d</small> : <small>{status?.message}{typeof status?.progress === 'number' ? ` ${Math.round(status.progress * 100)}%` : ''}</small>}{status?.file && status.state === 'loading' && <small>{status.file}</small>}{status?.state === 'error' && status.error && <small>{status.error}</small>}</div>;
 }
 
 function Detail({ memory, onClose, onEdit, onDelete }: { memory: Memory; onClose(): void; onEdit(): void; onDelete(): void }) {

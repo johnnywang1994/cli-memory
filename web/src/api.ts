@@ -1,4 +1,6 @@
 export type Topic = { topicKey: string; memoryCount: number; updatedAt: string | null; lastMemoryAt: string | null };
+export type EmbeddingRuntime = { backend: 'transformers' | 'ollama'; embeddingModel: string; embeddingVersion: string; dimension: number };
+export type EmbeddingStatus = { state: 'idle' | 'loading' | 'ready' | 'error'; backend: 'transformers' | 'ollama'; embeddingModel: string; phase: string; message: string; file?: string; progress?: number; loaded?: number; total?: number; updatedAt: string; error?: string };
 
 export type Memory = {
   id: string;
@@ -28,6 +30,8 @@ export type VectorCompatibility = {
   compatibleCount: number;
   incompatibleCount: number;
   legacyCount: number;
+  storedVectorDimension?: number;
+  activeVectorDimension?: number;
 };
 
 export type MemoryListResult = {
@@ -59,7 +63,7 @@ export type TopicReindexResult = {
 
 export type DocCollection = { topicKey: string; chunkCount: number; updatedAt: string };
 export type DocSourceSummary = { source: string; chunkCount: number; updatedAt: string };
-export type DocListResult = { topicKey: string; total: number; sources: DocSourceSummary[] };
+export type DocListResult = { topicKey: string; total: number; sources: DocSourceSummary[]; vectorCompatibility?: VectorCompatibility };
 export type DocChunk = {
   id: string;
   topicKey: string;
@@ -72,7 +76,33 @@ export type DocChunk = {
   vectorRank?: number;
   ftsRank?: number;
 };
-export type DocSearchResult = { topicKey: string; query: string; total: number; chunks: DocChunk[] };
+export type DocSourceMatch = {
+  source: string;
+  matchedChunkIndexes: number[];
+  includedChunkIndexes: number[];
+  totalChunks: number;
+  chunks: DocChunk[];
+  text: string;
+};
+export type DocSourceBundle = {
+  source: string;
+  chunkCount: number;
+  updatedAt: string;
+  chunkIndexes: number[];
+  chunks: DocChunk[];
+  text: string;
+};
+export type DocBrowseResult = { topicKey: string; total: number; sources: DocSourceBundle[]; vectorCompatibility?: VectorCompatibility };
+export type DocSearchResult = {
+  topicKey: string;
+  query: string;
+  total: number;
+  sourceTotal: number;
+  siblings: number;
+  full: boolean;
+  chunks: DocChunk[];
+  sources: DocSourceMatch[];
+};
 export type DocIndexResult = {
   topicKey: string;
   inputs: string[];
@@ -109,6 +139,8 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 const topicUrl = (topic: string) => `/api/topics/${encodeURIComponent(topic)}`;
 export const api = {
+  embedding: () => request<EmbeddingRuntime>('/api/embedding'),
+  embeddingStatus: () => request<EmbeddingStatus>('/api/embedding/status'),
   topics: () => request<Topic[]>('/api/topics'),
   list: (topic: string, offset = 0, signal?: AbortSignal) => request<MemoryListResult>(`${topicUrl(topic)}/memories?limit=50&offset=${offset}`, { signal }),
   search: (topic: string, query: string, signal?: AbortSignal) => request<MemorySearchResult>(`${topicUrl(topic)}/search`, { method: 'POST', body: JSON.stringify({ query, limit: 20 }), signal }),
@@ -121,6 +153,7 @@ export const api = {
   reindex: (topic: string, mode: 'stale' | 'all' = 'stale') => request<TopicReindexResult>(`${topicUrl(topic)}/reindex`, { method: 'POST', body: JSON.stringify({ mode }) }),
   docCollections: () => request<DocCollection[]>('/api/docs/collections'),
   docSources: (topic: string, signal?: AbortSignal) => request<DocListResult>(`/api/docs/${encodeURIComponent(topic)}/sources`, { signal }),
+  docBrowse: (topic: string, signal?: AbortSignal) => request<DocBrowseResult>(`/api/docs/${encodeURIComponent(topic)}/browse`, { signal }),
   docSearch: (topic: string, query: string, signal?: AbortSignal) => request<DocSearchResult>(`/api/docs/${encodeURIComponent(topic)}/search`, { method: 'POST', body: JSON.stringify({ query, limit: 20 }), signal }),
   docIndex: (topic: string, paths: string[], replace: boolean) => request<DocIndexResult>(`/api/docs/${encodeURIComponent(topic)}/index`, { method: 'POST', body: JSON.stringify({ paths, replace }) }),
   docDeleteSource: (topic: string, source: string) => request<{ topicKey: string; source: string; deleted: boolean }>(`/api/docs/${encodeURIComponent(topic)}/source`, { method: 'DELETE', body: JSON.stringify({ source }) }),

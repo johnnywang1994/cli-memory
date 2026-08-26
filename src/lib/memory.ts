@@ -1,5 +1,5 @@
 import { DB_URI } from './memory-backend/config';
-import { buildQueryEmbeddingText, getActiveEmbeddingTuple, isCompatibleEmbeddingProvenance } from './memory-backend/embedding';
+import { buildQueryEmbeddingText, embed, getActiveEmbeddingDimension, getActiveEmbeddingTuple, isCompatibleEmbeddingProvenance } from './memory-backend/embedding';
 import {
   dropTopicTable,
   ensureTopicTable,
@@ -7,6 +7,7 @@ import {
   getDb,
   getMemoryById,
   getReadyTopicTable,
+  getTopicVectorDimension,
   migrateTopicTableSchema,
   listTopicTables,
   MEMORY_SELECT_COLUMNS,
@@ -14,7 +15,6 @@ import {
   toMemoryRecord,
 } from './memory-backend/db';
 import { mergeMemoryRecords, scorePair } from './memory-backend/merge';
-import { embed } from './memory-backend/ollama';
 import { buildReflectionCandidate } from './memory-backend/reflection';
 import { buildMemoryEmbeddingPayload, buildMemoryRow, buildMemoryUpdateValues, prepareMemoryFields } from './memory-backend/row';
 import { buildFilterClause, buildVectorCompatibilityFilter, combineFilterClauses, rerankSearchResults } from './memory-backend/search';
@@ -117,6 +117,8 @@ export type VectorCompatibility = {
   compatibleCount: number;
   incompatibleCount: number;
   legacyCount: number;
+  storedVectorDimension?: number;
+  activeVectorDimension?: number;
 };
 
 export type PruneMemoriesInput = {
@@ -189,28 +191,91 @@ async function buildVectorCompatibilityMetadata(
   activeEmbedding: { embeddingModel: string; embeddingVersion: string },
 ) {
   if (!table) {
-    return {};
+    return { metadata: {}, dimensionMismatch: false };
   }
 
-  const [totalCount, compatibleCount, legacyCount] = await Promise.all([
+  const [totalCount, compatibleCount, legacyCount, storedVectorDimension, activeVectorDimension] = await Promise.all([
     table.countRows(),
     table.countRows(buildVectorCompatibilityFilter(activeEmbedding)),
     table.countRows(LEGACY_VECTOR_PROVENANCE_CLAUSE),
+    getTopicVectorDimension(table),
+    getActiveEmbeddingDimension(),
   ]);
-  const incompatibleCount = Math.max(0, totalCount - compatibleCount - legacyCount);
-  if (legacyCount === 0 && incompatibleCount === 0) {
-    return {};
+  const dimensionMismatch = storedVectorDimension !== null && storedVectorDimension !== activeVectorDimension;
+  const incompatibleCount = dimensionMismatch
+    ? Math.max(0, totalCount - legacyCount)
+    : Math.max(0, totalCount - compatibleCount - legacyCount);
+  if (legacyCount === 0 && incompatibleCount === 0 && !dimensionMismatch) {
+    return { metadata: {}, dimensionMismatch: false };
   }
 
   return {
-    vectorCompatibility: {
-      activeEmbedding,
-      compatibleCount,
-      incompatibleCount,
-      legacyCount,
-    } satisfies VectorCompatibility,
-    reindexHint: `Run: cli-memory reindex --topic ${topicKey} --mode stale`,
+    metadata: {
+      vectorCompatibility: {
+        activeEmbedding,
+        compatibleCount: dimensionMismatch ? 0 : compatibleCount,
+        incompatibleCount,
+        legacyCount,
+        storedVectorDimension: storedVectorDimension ?? undefined,
+        activeVectorDimension,
+      } satisfies VectorCompatibility,
+      reindexHint: `Run: cli-memory reindex --topic ${topicKey} --mode stale`,
+    },
+    dimensionMismatch,
   };
+}
+
+async function assertWritableVectorDimension(topicKey: string, table: Awaited<ReturnType<typeof getReadyTopicTable>>) {
+  if (!table) {
+    return;
+  }
+  const storedVectorDimension = await getTopicVectorDimension(table);
+  if (storedVectorDimension === null) {
+    return;
+  }
+  const activeVectorDimension = await getActiveEmbeddingDimension();
+  if (storedVectorDimension === activeVectorDimension) {
+    return;
+  }
+  throw new Error(
+    `Topic '${topicKey}' uses vector dim ${storedVectorDimension} but active model emits ${activeVectorDimension}. ` +
+    `Run: cli-memory reindex --topic ${topicKey} --mode stale`
+  );
+}
+
+async function rebuildTopicEmbeddings(topicKey: string, memories: MemoryRecord[]) {
+  const rows = await Promise.all(memories.map(async (memory) => {
+    const fields = prepareMemoryFields({
+      content: memory.content,
+      summary: memory.summary,
+      memoryType: memory.memoryType,
+      importance: memory.importance,
+      tags: memory.tags,
+      people: memory.people,
+      status: memory.status,
+      confidence: memory.confidence,
+      sourceConversation: memory.sourceConversation,
+      source: memory.source,
+      accessCount: memory.accessCount,
+      decay: memory.decay,
+      version: memory.version,
+    });
+    return buildMemoryRow(topicKey, fields, {
+      createdAt: memory.createdAt,
+      updatedAt: memory.updatedAt,
+      lastAccess: memory.lastAccess,
+      id: memory.id,
+    });
+  }));
+  await dropTopicTable(topicKey);
+  if (rows.length === 0) {
+    return;
+  }
+  const [first, ...rest] = rows;
+  const table = await ensureTopicTable(topicKey, first);
+  if (rest.length > 0) {
+    await table.add(rest);
+  }
 }
 
 export async function listTopics() {
@@ -253,6 +318,7 @@ export async function storeMemory(topicKey: string, input: MemoryInput, options:
   const row = await buildMemoryRow(normalizedTopicKey, fields);
   const table = await getReadyTopicTable(normalizedTopicKey);
   if (table) {
+    await assertWritableVectorDimension(normalizedTopicKey, table);
     await table.add([row]);
   } else {
     await ensureTopicTable(normalizedTopicKey, row);
@@ -277,7 +343,8 @@ export async function listMemories(topicKey: string, filter: MemoryFilter = {}) 
   const offset = filter.offset ?? 0;
   const clause = buildFilterClause(filter);
   const activeEmbedding = await getActiveEmbeddingTuple();
-  const compatibilityMetadata = await buildVectorCompatibilityMetadata(table, normalizedTopicKey, activeEmbedding);
+  const compatibility = await buildVectorCompatibilityMetadata(table, normalizedTopicKey, activeEmbedding);
+  const compatibilityMetadata = compatibility.metadata;
   let query = table
     .query()
     .withRowId()
@@ -323,12 +390,13 @@ export async function searchMemories(topicKey: string, queryText: string, filter
   const clause = buildFilterClause(filter);
   const candidateLimit = Math.min(50, Math.max((filter.limit ?? 10) * 3, filter.limit ?? 10));
   const activeEmbedding = mode === 'fts' ? null : await getActiveEmbeddingTuple();
-  const compatibilityMetadata = activeEmbedding
+  const compatibility = activeEmbedding
     ? await buildVectorCompatibilityMetadata(table, normalizedTopicKey, activeEmbedding)
-    : {};
+    : { metadata: {}, dimensionMismatch: false };
+  const compatibilityMetadata = compatibility.metadata;
   const vectorClause = activeEmbedding ? buildVectorCompatibilityFilter(activeEmbedding) : undefined;
   const [vectorRows, ftsRows] = await Promise.all([
-    mode === 'fts'
+    mode === 'fts' || compatibility.dimensionMismatch
       ? Promise.resolve([] as Record<string, unknown>[])
       : (async () => {
           const embedding = await embed(buildQueryEmbeddingText(queryValue));
@@ -402,6 +470,7 @@ export async function updateMemory(topicKey: string, id: string, input: MemoryUp
   if (!table) {
     return null;
   }
+  await assertWritableVectorDimension(normalizedTopicKey, table);
 
   const existing = await getMemoryById(normalizedTopicKey, memoryId);
   if (!existing) {
@@ -472,6 +541,7 @@ export async function mergeMemory(topicKey: string, targetId: string, sourceId: 
   if (!table) {
     return null;
   }
+  await assertWritableVectorDimension(normalizedTopicKey, table);
 
   const target = await getMemoryById(normalizedTopicKey, normalizedTargetId);
   const source = await getMemoryById(normalizedTopicKey, normalizedSourceId);
@@ -642,6 +712,10 @@ export async function importTopic(
       await dropTopicTable(targetTopicKey);
     }
   }
+  const existingTable = await getReadyTopicTable(targetTopicKey);
+  if (existingTable) {
+    await assertWritableVectorDimension(targetTopicKey, existingTable);
+  }
 
   let storedCount = 0;
   let skippedCount = 0;
@@ -713,6 +787,19 @@ export async function reindexTopic(topicKey: string, input: ReindexTopicInput = 
   const matching = mode === 'all'
     ? memories
     : memories.filter((memory) => !isCompatibleEmbeddingProvenance(memory, activeEmbedding));
+  const compatibility = await buildVectorCompatibilityMetadata(table, normalizedTopicKey, activeEmbedding);
+  if (compatibility.dimensionMismatch) {
+    await rebuildTopicEmbeddings(normalizedTopicKey, memories);
+    return {
+      topicKey: normalizedTopicKey,
+      mode,
+      limit,
+      offset,
+      total: memories.length,
+      reindexed: memories.length,
+      activeEmbedding,
+    };
+  }
   const candidates = matching.slice(offset, offset + limit);
 
   for (const memory of candidates) {

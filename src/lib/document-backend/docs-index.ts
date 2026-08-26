@@ -2,9 +2,8 @@ import { randomUUID } from 'crypto';
 import * as path from 'path';
 import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
 import { DOCS_CHUNK_OVERLAP, DOCS_CHUNK_SIZE } from '../memory-backend/config';
-import { getActiveEmbeddingTuple, MULTILINGUAL_DOCUMENT_PREFIX } from '../memory-backend/embedding';
-import { embed } from '../memory-backend/ollama';
-import { escapeSqlString, ensureDocsTable, getReadyDocsTable, type DocChunkRow } from './docs-db';
+import { buildDocChunkEmbeddingText, embed, getActiveEmbeddingDimension, getActiveEmbeddingTuple } from '../memory-backend/embedding';
+import { dropDocsTable, escapeSqlString, ensureDocsTable, getDocsVectorDimension, getReadyDocsTable, type DocChunkRow } from './docs-db';
 import { createUrlLoadSession, isHttpUrl, loadDocumentsFromPath, type LoadedSource } from './docs-loader';
 
 export type IndexDocsResult = {
@@ -62,6 +61,7 @@ async function indexLoadedSources(
   }
 
   const active = await getActiveEmbeddingTuple();
+  const activeVectorDimension = await getActiveEmbeddingDimension();
   const seen = new Set<string>();
   const uniqueValid = valid.filter((source) => {
     if (seen.has(source.source)) {
@@ -73,16 +73,33 @@ async function indexLoadedSources(
 
   const table = await getReadyDocsTable(normalizedTopicKey);
   const existingHashes = new Map<string, string>();
+  const existingSources = new Set<string>();
+  const tableVectorDimension = table ? await getDocsVectorDimension(table) : null;
   if (table) {
     const rows = await table.query().select(['source', 'contentHash', 'embeddingModel', 'embeddingVersion'] as string[]).toArray();
     for (const row of rows) {
-      existingHashes.set(String(row.source), `${String(row.contentHash)}|${String(row.embeddingModel ?? '')}|${String(row.embeddingVersion ?? '')}`);
+      const source = String(row.source);
+      existingSources.add(source);
+      existingHashes.set(source, `${String(row.contentHash)}|${String(row.embeddingModel ?? '')}|${String(row.embeddingVersion ?? '')}|${tableVectorDimension ?? ''}`);
     }
   }
 
-  const dedupKey = (source: LoadedSource) => `${source.contentHash}|${active.embeddingModel}|${active.embeddingVersion}`;
+  const dedupKey = (source: LoadedSource) => `${source.contentHash}|${active.embeddingModel}|${active.embeddingVersion}|${activeVectorDimension}`;
   const toIndex = uniqueValid.filter((source) => options.replace || existingHashes.get(source.source) !== dedupKey(source));
   const unchanged = uniqueValid.length - toIndex.length;
+
+  const dimensionMismatch = tableVectorDimension !== null && tableVectorDimension !== activeVectorDimension;
+  if (dimensionMismatch && table) {
+    const incomingSources = new Set(uniqueValid.map((source) => source.source));
+    const coversExistingCollection = [...existingSources].every((source) => incomingSources.has(source));
+    if (!options.replace && !coversExistingCollection) {
+      throw new Error(
+        `Doc collection '${normalizedTopicKey}' uses vector dim ${tableVectorDimension} but active model emits ${activeVectorDimension}. ` +
+        `Reindex the full collection or rerun with --replace.`
+      );
+    }
+    await dropDocsTable(normalizedTopicKey);
+  }
 
   if (options.replace && table) {
     const retainedSources = new Set(sources.map((source) => source.source));
@@ -116,7 +133,7 @@ async function indexLoadedSources(
   const now = new Date().toISOString();
 
   let chunksStored = 0;
-  let targetTable = table;
+  let targetTable = dimensionMismatch ? null : table;
   for (const source of toIndex) {
     const chunks = await splitSourceIntoChunks(source, splitter);
     if (existingHashes.has(source.source) && targetTable) {
@@ -125,7 +142,11 @@ async function indexLoadedSources(
 
     const rows: DocChunkRow[] = [];
     for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
-      const vector = await embed(`${MULTILINGUAL_DOCUMENT_PREFIX}${chunks[chunkIndex].text}`);
+      const title = chunks[chunkIndex].metadata.title;
+      const vector = await embed(buildDocChunkEmbeddingText({
+        text: chunks[chunkIndex].text,
+        title: typeof title === 'string' ? title : path.basename(source.source),
+      }));
       rows.push({
         id: randomUUID(),
         topicKey: normalizedTopicKey,

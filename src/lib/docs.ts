@@ -1,6 +1,7 @@
-import { escapeSqlString, dropDocsTable, getDocsDb, getReadyDocsTable, listDocsTables } from './document-backend/docs-db';
+import { DOC_CHUNK_COLUMNS, escapeSqlString, dropDocsTable, getDocsDb, getDocsVectorDimension, getReadyDocsTable, listDocsTables, toDocChunkRecord } from './document-backend/docs-db';
 import { indexDocs as runIndexDocs } from './document-backend/docs-index';
 import { searchDocs as runSearchDocs } from './document-backend/docs-search';
+import { buildCompatibilityClause, getActiveEmbeddingDimension, getActiveEmbeddingTuple } from './memory-backend/embedding';
 
 export type { IndexDocsResult } from './document-backend/docs-index';
 export type { SearchDocsResult, SearchDocsOptions } from './document-backend/docs-search';
@@ -10,7 +11,7 @@ export async function indexDocs(topicKey: string, inputs: string[], options: { r
   return runIndexDocs(topicKey, inputs, options);
 }
 
-export async function searchDocs(topicKey: string, query: string, options: { limit?: number; source?: string } = {}) {
+export async function searchDocs(topicKey: string, query: string, options: import('./document-backend/docs-search').SearchDocsOptions = {}) {
   return runSearchDocs(topicKey, query, options);
 }
 
@@ -20,7 +21,32 @@ export type DocSourceSummary = {
   updatedAt: string;
 };
 
-export async function listDocs(topicKey: string): Promise<{ topicKey: string; total: number; sources: DocSourceSummary[] }> {
+export type DocSourceBundle = {
+  source: string;
+  chunkCount: number;
+  updatedAt: string;
+  chunkIndexes: number[];
+  chunks: import('./document-backend/docs-db').DocChunkRecord[];
+  text: string;
+};
+
+export type DocVectorCompatibility = {
+  activeEmbedding: { embeddingModel: string; embeddingVersion: string };
+  compatibleCount: number;
+  incompatibleCount: number;
+  legacyCount: number;
+  storedVectorDimension?: number;
+  activeVectorDimension?: number;
+};
+
+const LEGACY_VECTOR_PROVENANCE_CLAUSE = "(embeddingModel IS NULL OR embeddingModel = '' OR embeddingVersion IS NULL OR embeddingVersion = '')";
+
+export async function listDocs(topicKey: string): Promise<{
+  topicKey: string;
+  total: number;
+  sources: DocSourceSummary[];
+  vectorCompatibility?: DocVectorCompatibility;
+}> {
   const normalizedTopicKey = requireTopicKey(topicKey);
   const table = await getReadyDocsTable(normalizedTopicKey);
   if (!table) {
@@ -50,6 +76,56 @@ export async function listDocs(topicKey: string): Promise<{ topicKey: string; to
     topicKey: normalizedTopicKey,
     total: rows.length,
     sources,
+    ...await buildVectorCompatibilityMetadata(table),
+  };
+}
+
+export async function browseDocs(topicKey: string): Promise<{
+  topicKey: string;
+  total: number;
+  sources: DocSourceBundle[];
+  vectorCompatibility?: DocVectorCompatibility;
+}> {
+  const normalizedTopicKey = requireTopicKey(topicKey);
+  const table = await getReadyDocsTable(normalizedTopicKey);
+  if (!table) {
+    return { topicKey: normalizedTopicKey, total: 0, sources: [] };
+  }
+
+  const rows = await table.query().select(DOC_CHUNK_COLUMNS as unknown as string[]).toArray();
+  const bySource = new Map<string, { updatedAt: string; chunks: import('./document-backend/docs-db').DocChunkRecord[] }>();
+  for (const row of rows) {
+    const chunk = toDocChunkRecord(row as Record<string, unknown>);
+    if (!chunk.source) {
+      continue;
+    }
+    const current = bySource.get(chunk.source) ?? { updatedAt: '', chunks: [] };
+    current.chunks.push(chunk);
+    const updatedAt = String((row as Record<string, unknown>).updatedAt ?? '');
+    if (updatedAt > current.updatedAt) {
+      current.updatedAt = updatedAt;
+    }
+    bySource.set(chunk.source, current);
+  }
+
+  const sources = [...bySource.entries()]
+    .map(([source, value]) => {
+      const chunks = value.chunks.sort((left, right) => left.chunkIndex - right.chunkIndex);
+      return {
+        source,
+        chunkCount: chunks.length,
+        updatedAt: value.updatedAt,
+        chunkIndexes: chunks.map((chunk) => chunk.chunkIndex),
+        chunks,
+        text: chunks.map((chunk) => chunk.text).join('\n\n'),
+      } satisfies DocSourceBundle;
+    })
+    .sort((left, right) => left.source.localeCompare(right.source));
+  return {
+    topicKey: normalizedTopicKey,
+    total: rows.length,
+    sources,
+    ...await buildVectorCompatibilityMetadata(table),
   };
 }
 
@@ -107,4 +183,33 @@ function requireTopicKey(topicKey?: string | null): string {
     throw new Error('topicKey is required. Pass --topic <topicKey>.');
   }
   return normalizedTopicKey;
+}
+
+async function buildVectorCompatibilityMetadata(table: NonNullable<Awaited<ReturnType<typeof getReadyDocsTable>>>) {
+  const activeEmbedding = await getActiveEmbeddingTuple();
+  const [totalCount, compatibleCount, legacyCount, storedVectorDimension, activeVectorDimension] = await Promise.all([
+    table.countRows(),
+    table.countRows(buildCompatibilityClause(activeEmbedding)),
+    table.countRows(LEGACY_VECTOR_PROVENANCE_CLAUSE),
+    getDocsVectorDimension(table),
+    getActiveEmbeddingDimension(),
+  ]);
+  const dimensionMismatch = storedVectorDimension !== null && storedVectorDimension !== activeVectorDimension;
+  const incompatibleCount = dimensionMismatch
+    ? Math.max(0, totalCount - legacyCount)
+    : Math.max(0, totalCount - compatibleCount - legacyCount);
+  if (legacyCount === 0 && incompatibleCount === 0 && !dimensionMismatch) {
+    return {};
+  }
+
+  return {
+    vectorCompatibility: {
+      activeEmbedding,
+      compatibleCount: dimensionMismatch ? 0 : compatibleCount,
+      incompatibleCount,
+      legacyCount,
+      storedVectorDimension: storedVectorDimension ?? undefined,
+      activeVectorDimension,
+    } satisfies DocVectorCompatibility,
+  };
 }

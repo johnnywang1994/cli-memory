@@ -158,6 +158,21 @@ export async function dropDocsTable(topicKey: string): Promise<void> {
   await db.dropTable(tableName);
 }
 
+export async function getDocsVectorDimension(table: lancedb.Table): Promise<number | null> {
+  const rows = await table.query().select(['vector'] as string[]).limit(1).toArray();
+  const vector = rows[0]?.vector;
+  if (Array.isArray(vector)) {
+    return vector.length;
+  }
+  if (vector && typeof vector === 'object' && 'length' in vector && typeof vector.length === 'number') {
+    return vector.length;
+  }
+  if (ArrayBuffer.isView(vector) && 'length' in vector && typeof vector.length === 'number') {
+    return vector.length;
+  }
+  return null;
+}
+
 export function toDocChunkRecord(row: Record<string, unknown>): DocChunkRecord {
   const record: DocChunkRecord = {
     id: String(row.id ?? ''),

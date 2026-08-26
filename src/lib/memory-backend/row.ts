@@ -1,6 +1,5 @@
 import { randomUUID } from 'crypto';
-import { buildDocumentEmbeddingText, getActiveEmbeddingTuple } from './embedding';
-import { embed } from './ollama';
+import { buildDocumentEmbeddingText, embed, getActiveEmbeddingTuple } from './embedding';
 import type { MemoryRow } from './types';
 import {
   buildSearchableText,

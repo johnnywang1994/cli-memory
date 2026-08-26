@@ -64,11 +64,20 @@ function docsService(overrides = {}) {
       total: 10,
       sources: [{ source: '/notes.md', chunkCount: 10, updatedAt: record.updatedAt }],
     }),
+    browseDocs: async (topic) => ({
+      topicKey: topic,
+      total: 10,
+      sources: [{ source: '/notes.md', chunkCount: 10, updatedAt: record.updatedAt, chunkIndexes: [0], chunks: [{ id: 'c1', topicKey: topic, source: '/notes.md', chunkIndex: 0, text: 'cache invalidation', metadata: {}, distance: 0.5, hybridScore: 0.02, vectorRank: 1, ftsRank: 1 }], text: 'cache invalidation' }],
+    }),
     searchDocs: async (topic, query, options) => ({
       topicKey: topic,
       query,
       total: 1,
+      sourceTotal: 1,
+      siblings: options?.siblings ?? 1,
+      full: options?.full === true,
       chunks: [{ id: 'c1', topicKey: topic, source: '/notes.md', chunkIndex: 0, text: 'cache invalidation', metadata: {}, distance: 0.5, hybridScore: 0.02, vectorRank: 1, ftsRank: 1 }],
+      sources: [{ source: '/notes.md', matchedChunkIndexes: [0], includedChunkIndexes: [0], totalChunks: 1, chunks: [{ id: 'c1', topicKey: topic, source: '/notes.md', chunkIndex: 0, text: 'cache invalidation', metadata: {}, distance: 0.5, hybridScore: 0.02, vectorRank: 1, ftsRank: 1 }], text: 'cache invalidation' }],
     }),
     indexDocs: async (topic, paths, options) => ({
       topicKey: topic,
@@ -85,7 +94,11 @@ function docsService(overrides = {}) {
 }
 
 async function withServer(t, options) {
-  const server = createServer(options).listen(0, '127.0.0.1');
+  const server = createServer({
+    embeddingRuntime: async () => ({ backend: 'transformers', embeddingModel: 'onnx-community/embeddinggemma-300m-ONNX', embeddingVersion: 'v1', dimension: 768 }),
+    embeddingStatus: () => ({ state: 'ready', backend: 'transformers', embeddingModel: 'onnx-community/embeddinggemma-300m-ONNX', phase: 'ready', message: 'Embedding runtime ready.', updatedAt: '2026-01-01T00:00:00.000Z', progress: 1 }),
+    ...options,
+  }).listen(0, '127.0.0.1');
   await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
   t.after(() => new Promise((resolve) => server.close(resolve)));
   return `http://127.0.0.1:${server.address().port}`;
@@ -121,6 +134,17 @@ test('search responses preserve vector compatibility metadata', async (t) => {
     legacyCount: 3,
   });
   assert.equal(body.data.reindexHint, 'Run: cli-memory reindex --topic project --mode stale');
+});
+
+test('embedding endpoints expose runtime and status', async (t) => {
+  const base = await withServer(t, { service: service(), apiOnly: true });
+  const runtime = await fetch(`${base}/api/embedding`);
+  assert.equal(runtime.status, 200);
+  assert.equal((await runtime.json()).data.embeddingModel, 'onnx-community/embeddinggemma-300m-ONNX');
+
+  const status = await fetch(`${base}/api/embedding/status`);
+  assert.equal(status.status, 200);
+  assert.equal((await status.json()).data.state, 'ready');
 });
 
 test('list responses preserve vector compatibility metadata', async (t) => {
@@ -222,13 +246,21 @@ test('docs endpoints expose collections, sources, search, index and delete', asy
   assert.equal(sources.status, 200);
   assert.equal((await sources.json()).data.total, 10);
 
+  const browse = await fetch(`${base}/api/docs/project/browse`);
+  assert.equal(browse.status, 200);
+  assert.equal((await browse.json()).data.sources[0].source, '/notes.md');
+
   const search = await fetch(`${base}/api/docs/project/search`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'cache', limit: 5 }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'cache', limit: 5, siblings: 2, full: true }),
   });
   assert.equal(search.status, 200);
   const searchBody = await search.json();
   assert.equal(searchBody.data.total, 1);
+  assert.equal(searchBody.data.sourceTotal, 1);
+  assert.equal(searchBody.data.siblings, 2);
+  assert.equal(searchBody.data.full, true);
   assert.equal(searchBody.data.chunks[0].source, '/notes.md');
+  assert.equal(searchBody.data.sources[0].source, '/notes.md');
 
   const index = await fetch(`${base}/api/docs/project/index`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paths: ['/docs'], replace: true }),
@@ -259,7 +291,7 @@ test('docs endpoints validate inputs before calling the service', async (t) => {
     service: service(),
     docsService: docsService({
       indexDocs: async () => { indexCalls += 1; return { topicKey: 'p', inputs: [], filesScanned: 0, chunksStored: 0, unchanged: 0, skipped: [] }; },
-      searchDocs: async () => { searchCalls += 1; return { topicKey: 'p', query: 'q', total: 0, chunks: [] }; },
+      searchDocs: async () => { searchCalls += 1; return { topicKey: 'p', query: 'q', total: 0, sourceTotal: 0, siblings: 1, full: false, chunks: [], sources: [] }; },
     }),
     apiOnly: true,
   });
@@ -284,6 +316,16 @@ test('docs endpoints validate inputs before calling the service', async (t) => {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'x', limit: 500 }),
   });
   assert.equal(searchBadLimit.status, 400);
+
+  const searchBadSiblings = await fetch(`${base}/api/docs/project/search`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'x', siblings: 99 }),
+  });
+  assert.equal(searchBadSiblings.status, 400);
+
+  const searchBadFull = await fetch(`${base}/api/docs/project/search`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'x', full: 'yes' }),
+  });
+  assert.equal(searchBadFull.status, 400);
 
   assert.equal(indexCalls, 0);
   assert.equal(searchCalls, 0);

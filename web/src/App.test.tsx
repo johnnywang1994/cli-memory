@@ -12,6 +12,8 @@ const memory = (topic: string): Memory => ({
   source: null, sourceConversation: null, createdAt: '', updatedAt: '', lastAccess: '', accessCount: 0, version: 1, decay: 0.01,
 });
 const response = (data: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify({ success: status < 400, data }), { status, headers: { 'content-type': 'application/json' } }));
+const embedding = { backend: 'transformers', embeddingModel: 'onnx-community/embeddinggemma-300m-ONNX', embeddingVersion: 'v1', dimension: 768 } as const;
+const embeddingStatus = { state: 'ready', backend: 'transformers', embeddingModel: 'onnx-community/embeddinggemma-300m-ONNX', phase: 'ready', message: 'Embedding runtime ready.', updatedAt: '2026-01-01T00:00:00.000Z', progress: 1 } as const;
 
 test('a stale topic response cannot overwrite the newly selected topic', async () => {
   let resolveFirst!: (value: Response) => void;
@@ -22,6 +24,8 @@ test('a stale topic response cannot overwrite the newly selected topic', async (
       { topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null },
       { topicKey: 'beta', memoryCount: 1, updatedAt: null, lastMemoryAt: null },
     ]);
+    if (url === '/api/embedding') return response(embedding);
+    if (url === '/api/embedding/status') return response(embeddingStatus);
     if (url.includes('/alpha/memories')) return first;
     if (url.includes('/beta/memories')) return response({ memories: [memory('beta')], total: 1, limit: 50, offset: 0 });
     throw new Error(`Unexpected request: ${url}`);
@@ -37,6 +41,10 @@ test('a stale topic response cannot overwrite the newly selected topic', async (
 test('Escape closes a detail dialog', async () => {
   vi.spyOn(globalThis, 'fetch').mockImplementation((input) => String(input) === '/api/topics'
     ? response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }])
+    : String(input) === '/api/embedding'
+      ? response(embedding)
+      : String(input) === '/api/embedding/status'
+        ? response(embeddingStatus)
     : response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 }));
   renderApp();
   fireEvent.click(await screen.findByRole('button', { name: /alpha memory/i }));
@@ -49,6 +57,8 @@ test('memory delete failures close the dialog and surface an accessible error', 
   vi.spyOn(window, 'confirm').mockReturnValue(true);
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     if (String(input) === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (String(input) === '/api/embedding') return response(embedding);
+    if (String(input) === '/api/embedding/status') return response(embeddingStatus);
     if (init?.method === 'DELETE') return Promise.resolve(new Response(JSON.stringify({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Delete failed' } }), { status: 500 }));
     return response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 });
   });
@@ -63,6 +73,8 @@ test('shows a reindex button when list results include vector compatibility meta
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = String(input);
     if (url === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (url === '/api/embedding') return response(embedding);
+    if (url === '/api/embedding/status') return response(embeddingStatus);
     if (url.includes('/alpha/reindex')) return response({ topicKey: 'alpha', mode: 'stale', total: 1, reindexed: 1, limit: 100, offset: 0, activeEmbedding: { embeddingModel: 'test', embeddingVersion: 'v1' } });
     return response({
       memories: [memory('alpha')],
@@ -75,15 +87,64 @@ test('shows a reindex button when list results include vector compatibility meta
   });
   renderApp();
   const button = await screen.findByRole('button', { name: 'Reindex stale vectors' });
+  expect(screen.getByText('onnx-community/embeddinggemma-300m-ONNX')).toBeVisible();
   expect(screen.getByRole('status')).toHaveTextContent('Vector compatibility: 0 compatible, 1 incompatible, 1 legacy.');
   fireEvent.click(button);
   await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/topics/alpha/reindex', expect.objectContaining({ method: 'POST' })));
+});
+
+test('reindex button keeps batching until stale vectors are exhausted', async () => {
+  let reindexCalls = 0;
+  let memoryListCalls = 0;
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+    const url = String(input);
+    if (url === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 150, updatedAt: null, lastMemoryAt: null }]);
+    if (url === '/api/embedding') return response(embedding);
+    if (url === '/api/embedding/status') return response(embeddingStatus);
+    if (url.includes('/alpha/reindex')) {
+      reindexCalls += 1;
+      return response({
+        topicKey: 'alpha',
+        mode: 'stale',
+        total: reindexCalls === 1 ? 150 : 50,
+        reindexed: reindexCalls === 1 ? 100 : 50,
+        limit: 100,
+        offset: 0,
+        activeEmbedding: { embeddingModel: 'test', embeddingVersion: 'v1' },
+      });
+    }
+    if (url.includes('/alpha/memories')) {
+      memoryListCalls += 1;
+      return response(memoryListCalls === 1
+        ? {
+            memories: [memory('alpha')],
+            total: 1,
+            limit: 50,
+            offset: 0,
+            vectorCompatibility: { activeEmbedding: { embeddingModel: 'test', embeddingVersion: 'v1' }, compatibleCount: 0, incompatibleCount: 150, legacyCount: 0 },
+            reindexHint: 'Run: cli-memory reindex --topic alpha --mode stale',
+          }
+        : {
+            memories: [memory('alpha')],
+            total: 1,
+            limit: 50,
+            offset: 0,
+          });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  renderApp();
+  fireEvent.click(await screen.findByRole('button', { name: 'Reindex stale vectors' }));
+  await waitFor(() => expect(reindexCalls).toBe(2));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Reindex stale vectors' })).toBeNull());
 });
 
 test('shows a migrate schema button when a topic read requires migration', async () => {
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = String(input);
     if (url === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (url === '/api/embedding') return response(embedding);
+    if (url === '/api/embedding/status') return response(embeddingStatus);
     if (url.includes('/alpha/migrate-schema')) return response({ topicKey: 'alpha', migrated: true, reason: 'rebuilt' });
     if (url.includes('/alpha/memories')) {
       return Promise.resolve(new Response(JSON.stringify({ success: false, error: { code: 'SCHEMA_MIGRATION_REQUIRED', message: "Topic 'alpha' requires schema migration. Run: cli-memory migrate-schema --topic alpha" } }), { status: 409, headers: { 'content-type': 'application/json' } }));
@@ -95,4 +156,20 @@ test('shows a migrate schema button when a topic read requires migration', async
   expect(screen.getByRole('alert')).toHaveTextContent('requires schema migration');
   fireEvent.click(button);
   await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/topics/alpha/migrate-schema', expect.objectContaining({ method: 'POST' })));
+});
+
+test('shows embedding loading progress while runtime is still initializing', async () => {
+  let resolveEmbedding!: (value: Response) => void;
+  const embeddingPromise = new Promise<Response>((resolve) => { resolveEmbedding = resolve; });
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+    const url = String(input);
+    if (url === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (url === '/api/embedding') return embeddingPromise as Promise<Response>;
+    if (url === '/api/embedding/status') return response({ state: 'loading', backend: 'transformers', embeddingModel: 'onnx-community/embeddinggemma-300m-ONNX', phase: 'downloading', message: 'Loading model.onnx for onnx-community/embeddinggemma-300m-ONNX.', updatedAt: '2026-01-01T00:00:00.000Z', progress: 0.42, file: 'onnx/model.onnx' });
+    return response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 });
+  });
+  renderApp();
+  expect(await screen.findByText(/Loading model\.onnx/i)).toBeVisible();
+  expect(screen.getByText(/42%/)).toBeVisible();
+  resolveEmbedding(new Response(JSON.stringify({ success: true, data: embedding }), { status: 200, headers: { 'content-type': 'application/json' } }));
 });
