@@ -25,9 +25,13 @@ export type PreparedMemoryFields = {
   tags: string[];
   people: string[];
   status: string;
+  supersedes: string[];
+  supersededBy: string[];
   confidence: number;
   sourceConversation: string | null;
   source: string | null;
+  validFrom: string | null;
+  validTo: string | null;
   accessCount: number;
   decay: number;
   version: number;
@@ -41,9 +45,13 @@ type PrepareMemoryFieldArgs = {
   tags?: string[];
   people?: string[];
   status?: string;
+  supersedes?: string[];
+  supersededBy?: string[];
   confidence?: number;
   sourceConversation?: string | null;
   source?: string | null;
+  validFrom?: string | null;
+  validTo?: string | null;
   accessCount?: number;
   decay?: number;
   version?: number;
@@ -59,9 +67,13 @@ export function prepareMemoryFields(args: PrepareMemoryFieldArgs): PreparedMemor
     tags: normalizeTags(args.tags),
     people: normalizePeople(args.people),
     status: normalizeStatus(args.status),
+    supersedes: normalizeTags(args.supersedes),
+    supersededBy: normalizeTags(args.supersededBy),
     confidence: normalizeConfidence(args.confidence),
     sourceConversation: args.sourceConversation?.trim() || null,
     source: args.source?.trim() || null,
+    validFrom: args.validFrom?.trim() || null,
+    validTo: args.validTo?.trim() || null,
     accessCount: normalizeAccessCount(args.accessCount),
     decay: normalizeDecay(args.decay),
     version: normalizeVersion(args.version),
@@ -104,6 +116,7 @@ export async function buildMemoryRow(
   options: { createdAt?: string; updatedAt?: string; lastAccess?: string; id?: string } = {},
 ): Promise<MemoryRow> {
   const now = new Date().toISOString();
+  const createdAt = options.createdAt ?? now;
   const embeddingPayload = await buildMemoryEmbeddingPayload(fields);
 
   return {
@@ -118,10 +131,14 @@ export async function buildMemoryRow(
     peopleJson: JSON.stringify(fields.people),
     peopleText: makeDelimitedText(fields.people),
     status: fields.status,
+    supersedesJson: JSON.stringify(fields.supersedes),
+    supersededByJson: JSON.stringify(fields.supersededBy),
     confidence: fields.confidence,
     sourceConversation: fields.sourceConversation ?? '',
     source: fields.source ?? '',
-    createdAt: options.createdAt ?? now,
+    validFrom: fields.validFrom ?? createdAt,
+    validTo: fields.validTo ?? '',
+    createdAt,
     updatedAt: options.updatedAt ?? now,
     lastAccess: options.lastAccess ?? options.updatedAt ?? now,
     accessCount: fields.accessCount,
@@ -142,9 +159,13 @@ export function buildMemoryUpdateValues(row: MemoryRow, options?: { lastAccess?:
     peopleJson: row.peopleJson,
     peopleText: row.peopleText,
     status: row.status,
+    supersedesJson: row.supersedesJson,
+    supersededByJson: row.supersededByJson,
     confidence: row.confidence,
     sourceConversation: row.sourceConversation,
     source: row.source,
+    validFrom: row.validFrom,
+    validTo: row.validTo,
     updatedAt: row.updatedAt,
     lastAccess: options?.lastAccess ?? row.lastAccess,
     accessCount: row.accessCount,

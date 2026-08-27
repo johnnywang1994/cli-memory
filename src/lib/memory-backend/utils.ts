@@ -1,9 +1,10 @@
-import { LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, type MemoryTier } from './types';
+import { ACTIVE_MEMORY_STATUS, LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, SUPERSEDED_MEMORY_STATUS, type MemoryTier } from './types';
 
 export const DEFAULT_IMPORTANCE = 8;
 export const DEFAULT_CONFIDENCE = 0.8;
 export const DEFAULT_DECAY = 0.01;
-export const DEFAULT_STATUS = 'active';
+export const DEFAULT_STATUS = ACTIVE_MEMORY_STATUS;
+export const MEMORY_LIFECYCLE_STATUS_VALUES = [ACTIVE_MEMORY_STATUS, SUPERSEDED_MEMORY_STATUS] as const;
 
 export function normalizeStringArray(values: string[] | undefined): string[] {
   return [...new Set((values ?? []).map((value) => value.trim()).filter(Boolean))];

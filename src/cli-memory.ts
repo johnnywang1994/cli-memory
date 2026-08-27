@@ -40,6 +40,7 @@ import {
   retrieveContext,
   searchMemories,
   storeMemory,
+  supersedeMemory,
   updateMemory,
 } from './lib/memory';
 import { startServer } from './lib/memory-server';
@@ -64,6 +65,8 @@ type MemoryCommandOptions = {
   people?: string;
   status?: string;
   confidence?: number;
+  validFrom?: string;
+  with?: string;
   sourceConversation?: string;
   source?: string;
   title?: string;
@@ -119,6 +122,7 @@ const MEMORY_TOOL_SPECS = [
   { name: 'retrieve-context', description: 'Run anchor plus follow-up retrieval for complex queries', input: ['topicKey', 'query'] },
   { name: 'get-memory', description: 'Get one memory by id', input: ['topicKey', 'id'] },
   { name: 'update-memory', description: 'Update one memory', input: ['topicKey', 'id'] },
+  { name: 'supersede-memory', description: 'Supersede an old memory with a new or existing replacement', input: ['topicKey', 'oldId'] },
   { name: 'delete-memory', description: 'Delete one memory by id', input: ['topicKey', 'id'] },
   { name: 'merge-memory', description: 'Merge source memory into target memory', input: ['topicKey', 'targetId', 'sourceId'] },
   { name: 'consolidate-memories', description: 'Find or apply duplicate merges', input: ['topicKey'] },
@@ -502,6 +506,43 @@ withTopicOption(
 
 withTopicOption(
   program
+    .command('supersede <oldId> [content]')
+    .description('supersede one memory with a new or existing replacement memory')
+    .option('--with <newId>', 'use an existing replacement memory id')
+    .option('--stdin', 'read replacement content from stdin')
+    .option('-m, --memory-type <type>', `memory type: ${MEMORY_TYPE_VALUES.join(', ')}`)
+    .option('-i, --importance <number>', 'importance from 0 to 10', parseNumber)
+    .option('--tags <csv>', 'comma-separated tags')
+    .option('--people <csv>', 'comma-separated people')
+    .option('--confidence <number>', 'confidence from 0 to 1', parseNumber)
+    .option('--valid-from <iso>', 'override the replacement memory valid-from timestamp'),
+  'topic scope to supersede in'
+)
+  .action(async (oldId: string, content: string | undefined, options: MemoryCommandOptions) => {
+    const replacementId = options.with?.trim();
+    const hasInlineContent = Boolean(content?.trim());
+    const wantsStdin = Boolean(options.stdin);
+    if (replacementId && (hasInlineContent || wantsStdin)) {
+      throw new Error('content and --with cannot be used together');
+    }
+
+    const replacementContent = replacementId ? undefined : await resolveContent(content, wantsStdin);
+    printJson({ ok: true, ...await invokeCliTool('supersede-memory', {
+      topicKey: requireTopicKey(options.topic),
+      oldId,
+      content: replacementContent,
+      newId: replacementId,
+      memoryType: options.memoryType,
+      importance: options.importance,
+      tags: parseCsv(options.tags),
+      people: parseCsv(options.people),
+      confidence: options.confidence,
+      validFrom: options.validFrom,
+    }) });
+  });
+
+withTopicOption(
+  program
     .command('merge <targetId> <sourceId>')
   .description('merge one memory into another')
   .option('-s, --summary <text>', 'merged summary override')
@@ -679,7 +720,15 @@ program.parseAsync(process.argv).catch((error: unknown) => {
     return;
   }
   const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${JSON.stringify({ ok: false, error: message }, null, 2)}\n`);
+  const code = error instanceof CommanderError
+    ? undefined
+    : typeof error === 'object' && error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : undefined;
+  const details = typeof error === 'object' && error && 'details' in error && (error as { details?: unknown }).details && typeof (error as { details?: unknown }).details === 'object'
+    ? (error as { details: Record<string, unknown> }).details
+    : undefined;
+  process.stderr.write(`${JSON.stringify({ ok: false, error: code ?? message, ...(details ?? {}) }, null, 2)}\n`);
   process.exitCode = 1;
 });
 
@@ -881,6 +930,19 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
       accessCount: readNumber(p, 'accessCount'), decay: readNumber(p, 'decay'),
       version: readNumber(p, 'version'),
     }) };
+  },
+  'supersede-memory': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return await supersedeMemory(topicKey, readString(p, 'oldId', true) as string, {
+      content: readString(p, 'content'),
+      newId: readString(p, 'newId'),
+      memoryType: readString(p, 'memoryType'),
+      importance: readNumber(p, 'importance'),
+      tags: readStringArray(p, 'tags'),
+      people: readStringArray(p, 'people'),
+      confidence: readNumber(p, 'confidence'),
+      validFrom: readString(p, 'validFrom'),
+    });
   },
   'delete-memory': async (p) => {
     const topicKey = requireTopicKey(readString(p, 'topicKey', true));

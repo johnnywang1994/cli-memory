@@ -64,10 +64,11 @@ Inputs are the current query or memory candidate, the available topics, a stable
    ```
 
 8. Before storing, search the same `topicKey` for an existing related memory. Update or merge the canonical memory instead of creating a duplicate.
-9. Before every write, score the candidate's durability and future usefulness from 0 to 10. If `importance < 5`, skip the write and do not call `store-memory`. Use `importance` 5-6 for working-tier memories and 7 or higher for long-term memories; Skill activation alone is never permission to persist data.
-10. If `list-memories` or `search-memories` returns `vectorCompatibility` with a `reindexHint`, treat that as maintenance guidance for the topic. Continue with current results when possible, and use `reindex-topic` or `cli-memory reindex --topic <topicKey> --mode stale` when vector compatibility matters for the task.
-11. For qualifying writes, explicitly choose `summary`, `memoryType`, `importance`, and useful `tags`, `people`, or `confidence` when known. Valid memory types are `Preference`, `Fact`, `Relationship`, `Goal`, `Decision`, `Task`, and `Reflection`.
-12. Report only results actually returned by the command. Keep tool output separate from conclusions.
+9. If a memory describes the same underlying fact with better wording, use `update-memory`. If two memories are duplicates, use `merge-memory`. If an older memory was previously valid but a newer state replaced it, use `supersede-memory` so the old one becomes historical rather than disappearing. Do not try to simulate this by setting `status` to `superseded` through a generic update.
+10. Before every write, score the candidate's durability and future usefulness from 0 to 10. If `importance < 5`, skip the write and do not call `store-memory`. Use `importance` 5-6 for working-tier memories and 7 or higher for long-term memories; Skill activation alone is never permission to persist data.
+11. If `list-memories` or `search-memories` returns `vectorCompatibility` with a `reindexHint`, treat that as maintenance guidance for the topic. Continue with current results when possible, and use `reindex-topic` or `cli-memory reindex --topic <topicKey> --mode stale` when vector compatibility matters for the task.
+12. For qualifying writes, explicitly choose `summary`, `memoryType`, `importance`, and useful `tags`, `people`, or `confidence` when known. Valid memory types are `Preference`, `Fact`, `Relationship`, `Goal`, `Decision`, `Task`, and `Reflection`.
+13. Report only results actually returned by the command. Keep tool output separate from conclusions.
 
 Prefer JSON machine calls:
 
@@ -78,6 +79,7 @@ cli-memory call retrieve-context '{"topicKey":"project-name","query":"constraint
 cli-memory call migrate-topic-schema '{"topicKey":"project-name"}'
 cli-memory call reindex-topic '{"topicKey":"project-name","mode":"stale"}'
 cli-memory call store-memory '{"topicKey":"project-name","content":"The team chose rolling deployments for this service.","summary":"Use rolling deployments","memoryType":"Decision","importance":8,"tags":["deployment"]}'
+cli-memory call supersede-memory '{"topicKey":"project-name","oldId":"mem_001","content":"The user now prefers Go for standalone CLI tools.","memoryType":"Preference","importance":9}'
 ```
 
 For longer dialogue, use `extract-conversation` to produce neutral sentence-level candidates, then classify and store qualifying candidates individually. Use `capture-conversation` only when every candidate should share the same explicit metadata.

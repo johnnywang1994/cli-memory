@@ -120,6 +120,7 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - `get <id> --topic <topicKey>`
 - `store [content] --topic <topicKey> [--memory-type <type>] [--importance N] [--tags <csv>] [--people <csv>] [--stdin]`
 - `update <id> [content] --topic <topicKey> [--stdin]`
+- `supersede <oldId> [content] --topic <topicKey> [--with <newId>] [--stdin] [--memory-type <type>] [--importance N] [--tags <csv>] [--people <csv>] [--confidence N] [--valid-from <iso>]`
 - `delete <id> --topic <topicKey>`
 - `extract [conversation] --topic <topicKey> [--limit N] [--min-importance N] [--skip-similar N] [--source-conversation <id>] [--stdin]`
 - `capture [conversation] --topic <topicKey> [--limit N] [--min-importance N] [--skip-similar N] [--memory-type <type>] [--importance N] [--tags <csv>] [--people <csv>] [--confidence N] [--allow-low-importance] [--stdin]`
@@ -143,8 +144,12 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - Every command outputs JSON except the long-running REST server.
 - Every memory read or write requires an explicit topic, so concurrent agents do not share implicit state.
 - Importance now maps to logical memory tiers: `0-6` is `working`, `7-10` is `long-term`.
+- Search defaults to `status=active`, so superseded memories do not appear in normal semantic retrieval unless you explicitly request them with `--status`.
 - `list` and `search` accept `--tiers working` or `--tiers long-term` to narrow results.
 - `retrieve-context` prefers `long-term` memories by default and only supplements from `working` when it needs more context. Pass `--tiers` to force a specific tier set.
+- Use `supersede` when the old memory was valid historically but a newer memory is now current. Use `update` for same-fact corrections and `merge` for duplicates.
+- Generic `store` and `update` do not set `status=superseded`; use `supersede` for that lifecycle change.
+- Generic `store` and `update` only accept ordinary current-state statuses such as `active` and `completed`.
 - `extract` previews neutral sentence-level candidates. `capture` requires an explicit memory type and importance before writing them.
 - `export` and `import` support backup, restore, and topic migration.
 - `migrate-schema` checks a topic against the latest required schema and applies any needed table repair or additive field migration.

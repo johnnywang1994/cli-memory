@@ -14,9 +14,13 @@ export type Memory = {
   tags: string[];
   people: string[];
   status: string;
+  supersedes: string[];
+  supersededBy: string[];
   confidence: number;
   source: string | null;
   sourceConversation: string | null;
+  validFrom: string | null;
+  validTo: string | null;
   createdAt: string;
   updatedAt: string;
   lastAccess: string;

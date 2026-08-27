@@ -296,11 +296,15 @@ function Detail({ memory, onClose, onEdit, onDelete }: { memory: Memory; onClose
         <Meta label="Topic" value={memory.topic} />
         <Meta label="Tier" value={memory.tier} />
         <Meta label="Status" value={memory.status} />
+        <Meta label="Supersedes" value={memory.supersedes.join(', ') || '—'} />
+        <Meta label="Superseded by" value={memory.supersededBy.join(', ') || '—'} />
         <Meta label="Tags" value={memory.tags.join(', ') || '—'} />
         <Meta label="People" value={memory.people.join(', ') || '—'} />
         <Meta label="Confidence" value={memory.confidence} />
         <Meta label="Source" value={memory.source || '—'} />
         <Meta label="Source conversation" value={memory.sourceConversation || '—'} />
+        <Meta label="Valid from" value={formatDate(memory.validFrom || '—')} />
+        <Meta label="Valid to" value={formatDate(memory.validTo || '—')} />
         <Meta label="Created" value={formatDate(memory.createdAt)} />
         <Meta label="Updated" value={formatDate(memory.updatedAt)} />
         <Meta label="Last access" value={formatDate(memory.lastAccess)} />

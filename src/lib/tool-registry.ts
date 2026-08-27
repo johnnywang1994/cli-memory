@@ -18,6 +18,7 @@ import {
   retrieveContext,
   searchMemories,
   storeMemory,
+  supersedeMemory,
   updateMemory,
 } from './memory';
 import { deleteDocSource, deleteDocs, indexDocContent, indexDocs, listDocCollections, listDocs, searchDocs } from './docs';
@@ -31,6 +32,7 @@ export const MEMORY_TOOL_SPECS = [
   { name: 'retrieve-context', description: 'Run anchor plus follow-up retrieval for complex queries', input: ['topicKey', 'query'] },
   { name: 'get-memory', description: 'Get one memory by id', input: ['topicKey', 'id'] },
   { name: 'update-memory', description: 'Update one memory', input: ['topicKey', 'id'] },
+  { name: 'supersede-memory', description: 'Supersede an old memory with a new or existing replacement', input: ['topicKey', 'oldId'] },
   { name: 'delete-memory', description: 'Delete one memory by id', input: ['topicKey', 'id'] },
   { name: 'merge-memory', description: 'Merge source memory into target memory', input: ['topicKey', 'targetId', 'sourceId'] },
   { name: 'consolidate-memories', description: 'Find or apply duplicate merges', input: ['topicKey'] },
@@ -95,6 +97,19 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
       sourceConversation: readString(p, 'sourceConversation'), source: readString(p, 'source'), accessCount: readNumber(p, 'accessCount'),
       decay: readNumber(p, 'decay'), version: readNumber(p, 'version'),
     }) };
+  },
+  'supersede-memory': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return await supersedeMemory(topicKey, readString(p, 'oldId', true) as string, {
+      content: readString(p, 'content'),
+      newId: readString(p, 'newId'),
+      memoryType: readString(p, 'memoryType'),
+      importance: readNumber(p, 'importance'),
+      tags: readStringArray(p, 'tags'),
+      people: readStringArray(p, 'people'),
+      confidence: readNumber(p, 'confidence'),
+      validFrom: readString(p, 'validFrom'),
+    });
   },
   'delete-memory': async (p) => { const topicKey = requireTopicKey(readString(p, 'topicKey', true)); const id = readString(p, 'id', true) as string; return { id, deleted: await deleteMemory(topicKey, id) }; },
   'merge-memory': async (p) => {

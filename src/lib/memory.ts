@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { DB_URI } from './memory-backend/config';
 import { buildQueryEmbeddingText, embed, getActiveEmbeddingDimension, getActiveEmbeddingTuple, isCompatibleEmbeddingProvenance } from './memory-backend/embedding';
 import {
@@ -18,9 +19,9 @@ import { mergeMemoryRecords, scorePair } from './memory-backend/merge';
 import { buildReflectionCandidate } from './memory-backend/reflection';
 import { buildMemoryEmbeddingPayload, buildMemoryRow, buildMemoryUpdateValues, prepareMemoryFields } from './memory-backend/row';
 import { buildFilterClause, buildVectorCompatibilityFilter, combineFilterClauses, rerankSearchResults } from './memory-backend/search';
-import { LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, type MemoryRecord } from './memory-backend/types';
-export { LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES };
-import { normalizeImportance, requireTrimmed } from './memory-backend/utils';
+import { ACTIVE_MEMORY_STATUS, LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, SUPERSEDED_MEMORY_STATUS, type MemoryRecord } from './memory-backend/types';
+export { ACTIVE_MEMORY_STATUS, LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, SUPERSEDED_MEMORY_STATUS };
+import { buildSearchableText, normalizeImportance, requireTrimmed } from './memory-backend/utils';
 import { extractConversationCandidates } from './memory-extraction';
 
 // ---------------------------------------------------------------------------
@@ -35,9 +36,13 @@ export type MemoryInput = {
   tags?: string[];
   people?: string[];
   status?: string;
+  supersedes?: string[];
+  supersededBy?: string[];
   confidence?: number;
   sourceConversation?: string | null;
   source?: string | null;
+  validFrom?: string | null;
+  validTo?: string | null;
   accessCount?: number;
   decay?: number;
   version?: number;
@@ -82,7 +87,19 @@ export type ConsolidateMemoriesInput = {
   maxMerges?: number;
 };
 
-export type StoreMemoryOptions = { allowLowImportance?: boolean };
+export type StoreMemoryOptions = { allowLowImportance?: boolean; allowLifecycleMutation?: boolean };
+export type UpdateMemoryOptions = { allowLifecycleMutation?: boolean };
+
+export type SupersedeMemoryInput = {
+  content?: string;
+  newId?: string;
+  memoryType?: string;
+  importance?: number;
+  tags?: string[];
+  people?: string[];
+  confidence?: number;
+  validFrom?: string;
+};
 
 export type ImportTopicInput = {
   topicKey?: string;
@@ -169,10 +186,106 @@ export type RetrieveContextInput = {
   touch?: boolean;
 };
 
+export type SupersedeMemoryResult = {
+  changed: boolean;
+  reason?: string;
+  superseded: MemoryRecord;
+  replacement: MemoryRecord;
+};
+
 export const EXPORT_FORMAT_VERSION = 2;
 const LEGACY_VECTOR_PROVENANCE_CLAUSE = "(embeddingModel IS NULL OR embeddingModel = '' OR embeddingVersion IS NULL OR embeddingVersion = '')";
 
 export const MEMORY_ROOT = DB_URI;
+
+function buildSearchStatusFilter(filter: MemoryFilter): MemoryFilter {
+  if ((filter.status?.length ?? 0) > 0) {
+    return filter;
+  }
+  return { ...filter, status: [ACTIVE_MEMORY_STATUS] };
+}
+
+function buildLifecycleUpdateValues(memory: MemoryRecord, overrides: Partial<MemoryRecord> = {}) {
+  const next = { ...memory, ...overrides };
+  return {
+    status: next.status,
+    supersedesJson: JSON.stringify(next.supersedes),
+    supersededByJson: JSON.stringify(next.supersededBy),
+    validFrom: next.validFrom,
+    validTo: next.validTo ?? '',
+    updatedAt: next.updatedAt,
+    version: next.version,
+    searchableText: buildSearchableText({
+      summary: next.summary,
+      content: next.content,
+      memoryType: next.memoryType,
+      tags: next.tags,
+      people: next.people,
+      status: next.status,
+      sourceConversation: next.sourceConversation,
+    }),
+  };
+}
+
+function uniqueIds(values: Array<string | null | undefined>): string[] {
+  return [...new Set(values.map((value) => value?.trim()).filter(Boolean) as string[])];
+}
+
+function memoryParticipatesInSupersedeHistory(memory: MemoryRecord): boolean {
+  return memory.status === SUPERSEDED_MEMORY_STATUS || memory.supersedes.length > 0 || memory.supersededBy.length > 0;
+}
+
+function hasLifecycleMutation(input: Pick<MemoryInput, 'supersedes' | 'supersededBy' | 'validFrom' | 'validTo'>): boolean {
+  return input.supersedes !== undefined || input.supersededBy !== undefined || input.validFrom !== undefined || input.validTo !== undefined;
+}
+
+function buildMemoryError(code: string, message: string, details: Record<string, unknown>): Error {
+  return Object.assign(new Error(message), { code, details });
+}
+
+function buildMemoryNotFoundError(memoryId: string): Error {
+  return buildMemoryError('memory_not_found', `Memory '${memoryId}' was not found.`, { memoryId });
+}
+
+function buildInvalidSupersedeError(reason: string): Error {
+  return buildMemoryError('invalid_supersede', reason, { reason });
+}
+
+function buildAlreadySupersededError(memory: MemoryRecord): Error {
+  return buildMemoryError('memory_already_superseded', `Memory '${memory.id}' is already superseded.`, {
+    memoryId: memory.id,
+    supersededBy: memory.supersededBy,
+    hint: 'Supersede the current active replacement instead.',
+  });
+}
+
+function parseIsoTimestamp(value: string, fieldName: string): number {
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) {
+    throw buildInvalidSupersedeError(`${fieldName} must be a valid ISO 8601 timestamp.`);
+  }
+  return parsed;
+}
+
+function assertAllowedGenericStatus(status: string | undefined): void {
+  if (status === undefined || status === ACTIVE_MEMORY_STATUS || status === 'completed') {
+    return;
+  }
+  throw new Error('status must be one of: active, completed');
+}
+
+async function findMemoryByIdInOtherTopic(currentTopicKey: string, memoryId: string): Promise<MemoryRecord | null> {
+  for (const topic of await listTopicTables()) {
+    if (topic.topicKey === currentTopicKey) {
+      continue;
+    }
+    const memory = await getMemoryById(topic.topicKey, memoryId);
+    if (memory) {
+      return memory;
+    }
+  }
+  return null;
+}
 
 export function requireTopicKey(topicKey?: string | null) {
   const normalizedTopicKey = topicKey?.trim();
@@ -250,9 +363,13 @@ async function rebuildTopicEmbeddings(topicKey: string, memories: MemoryRecord[]
       tags: memory.tags,
       people: memory.people,
       status: memory.status,
+      supersedes: memory.supersedes,
+      supersededBy: memory.supersededBy,
       confidence: memory.confidence,
       sourceConversation: memory.sourceConversation,
       source: memory.source,
+      validFrom: memory.validFrom,
+      validTo: memory.validTo,
       accessCount: memory.accessCount,
       decay: memory.decay,
       version: memory.version,
@@ -303,11 +420,32 @@ export async function listTopics() {
 export async function storeMemory(topicKey: string, input: MemoryInput, options: StoreMemoryOptions = {}) {
   const normalizedTopicKey = requireTopicKey(topicKey);
   const importance = normalizeImportance(input.importance);
+  if (!options.allowLifecycleMutation && hasLifecycleMutation(input)) {
+    throw buildInvalidSupersedeError('Lifecycle fields are reserved for supersede-memory and import/migration paths.');
+  }
+  if (input.status === SUPERSEDED_MEMORY_STATUS) {
+    throw buildInvalidSupersedeError('status superseded is reserved for supersede-memory');
+  }
+  assertAllowedGenericStatus(input.status);
 
   const fields = prepareMemoryFields({
-    ...input,
     content: requireTrimmed(input.content, 'content'),
+    summary: input.summary,
+    memoryType: input.memoryType,
     importance,
+    tags: input.tags,
+    people: input.people,
+    status: input.status,
+    supersedes: input.supersedes,
+    supersededBy: input.supersededBy,
+    confidence: input.confidence,
+    sourceConversation: input.sourceConversation,
+    source: input.source,
+    validFrom: input.validFrom,
+    validTo: input.validTo,
+    accessCount: input.accessCount,
+    decay: input.decay,
+    version: input.version,
   });
   const row = await buildMemoryRow(normalizedTopicKey, fields);
   const table = await getReadyTopicTable(normalizedTopicKey);
@@ -381,8 +519,9 @@ export async function searchMemories(topicKey: string, queryText: string, filter
     };
   }
 
-  const clause = buildFilterClause(filter);
-  const candidateLimit = Math.min(50, Math.max((filter.limit ?? 10) * 3, filter.limit ?? 10));
+  const searchFilter = buildSearchStatusFilter(filter);
+  const clause = buildFilterClause(searchFilter);
+  const candidateLimit = Math.min(50, Math.max((searchFilter.limit ?? 10) * 3, searchFilter.limit ?? 10));
   const activeEmbedding = mode === 'fts' ? null : await getActiveEmbeddingTuple();
   const compatibility = activeEmbedding
     ? await buildVectorCompatibilityMetadata(table, normalizedTopicKey, activeEmbedding)
@@ -419,8 +558,8 @@ export async function searchMemories(topicKey: string, queryText: string, filter
         })(),
   ]);
 
-  const memories = rerankSearchResults(vectorRows, ftsRows, filter.limit ?? 10);
-  if (filter.touch && memories.length > 0) {
+  const memories = rerankSearchResults(vectorRows, ftsRows, searchFilter.limit ?? 10);
+  if (searchFilter.touch && memories.length > 0) {
     await touchMemoryRecords(table, memories);
     memories.forEach((memory) => {
       memory.lastAccess = new Date().toISOString();
@@ -457,9 +596,16 @@ export async function getMemory(topicKey: string, id: string, touch = true) {
   return memory;
 }
 
-export async function updateMemory(topicKey: string, id: string, input: MemoryUpdateInput) {
+export async function updateMemory(topicKey: string, id: string, input: MemoryUpdateInput, options: UpdateMemoryOptions = {}) {
   const normalizedTopicKey = requireTopicKey(topicKey);
   const memoryId = requireTrimmed(id, 'id');
+  if (!options.allowLifecycleMutation && hasLifecycleMutation(input)) {
+    throw buildInvalidSupersedeError('Lifecycle fields are reserved for supersede-memory and import/migration paths.');
+  }
+  if (input.status === SUPERSEDED_MEMORY_STATUS) {
+    throw buildInvalidSupersedeError('status superseded is reserved for supersede-memory');
+  }
+  assertAllowedGenericStatus(input.status);
   const table = await getReadyTopicTable(normalizedTopicKey);
   if (!table) {
     return null;
@@ -470,6 +616,9 @@ export async function updateMemory(topicKey: string, id: string, input: MemoryUp
   if (!existing) {
     return null;
   }
+  if (!options.allowLifecycleMutation && memoryParticipatesInSupersedeHistory(existing) && input.status !== undefined && input.status !== existing.status) {
+    throw buildInvalidSupersedeError('Cannot change status on memories that participate in supersede history.');
+  }
 
   const fields = prepareMemoryFields({
     content: input.content ?? existing.content,
@@ -479,9 +628,13 @@ export async function updateMemory(topicKey: string, id: string, input: MemoryUp
     tags: input.tags ?? existing.tags,
     people: input.people ?? existing.people,
     status: input.status ?? existing.status,
+    supersedes: input.supersedes ?? existing.supersedes,
+    supersededBy: input.supersededBy ?? existing.supersededBy,
     confidence: input.confidence ?? existing.confidence,
     sourceConversation: input.sourceConversation === undefined ? existing.sourceConversation : input.sourceConversation,
     source: input.source === undefined ? existing.source : input.source,
+    validFrom: input.validFrom === undefined ? existing.validFrom : input.validFrom,
+    validTo: input.validTo === undefined ? existing.validTo : input.validTo,
     accessCount: input.accessCount ?? existing.accessCount,
     decay: input.decay ?? existing.decay,
     version: input.version ?? existing.version + 1,
@@ -509,6 +662,9 @@ export async function deleteMemory(topicKey: string, id: string) {
   if (!existing) {
     return false;
   }
+  if (memoryParticipatesInSupersedeHistory(existing)) {
+    throw buildInvalidSupersedeError('Cannot delete memories that participate in supersede history.');
+  }
   await table.delete(`id = '${escapeSqlString(memoryId)}'`);
   return true;
 }
@@ -530,6 +686,10 @@ export async function mergeMemory(topicKey: string, targetId: string, sourceId: 
   if (normalizedTargetId === normalizedSourceId) {
     throw new Error('targetId and sourceId must be different');
   }
+  if (input.status === SUPERSEDED_MEMORY_STATUS) {
+    throw buildInvalidSupersedeError('status superseded is reserved for supersede-memory');
+  }
+  assertAllowedGenericStatus(input.status);
 
   const table = await getReadyTopicTable(normalizedTopicKey);
   if (!table) {
@@ -542,7 +702,146 @@ export async function mergeMemory(topicKey: string, targetId: string, sourceId: 
   if (!target || !source) {
     return null;
   }
+  if (memoryParticipatesInSupersedeHistory(target) || memoryParticipatesInSupersedeHistory(source)) {
+    throw buildInvalidSupersedeError('Cannot merge memories that participate in supersede history.');
+  }
   return mergeMemoryRecords(table, target, source, input);
+}
+
+export async function supersedeMemory(topicKey: string, oldId: string, input: SupersedeMemoryInput): Promise<SupersedeMemoryResult> {
+  const normalizedTopicKey = requireTopicKey(topicKey);
+  const normalizedOldId = requireTrimmed(oldId, 'oldId');
+  const replacementContent = input.content?.trim();
+  const replacementId = input.newId?.trim();
+  const hasContent = Boolean(replacementContent);
+  const hasReplacementId = Boolean(replacementId);
+
+  if (hasContent === hasReplacementId) {
+    throw buildInvalidSupersedeError('Provide exactly one replacement source: content or newId');
+  }
+  if (replacementId && replacementId === normalizedOldId) {
+    throw buildInvalidSupersedeError('A memory cannot supersede itself.');
+  }
+
+  const table = await getReadyTopicTable(normalizedTopicKey);
+  if (!table) {
+    throw buildMemoryNotFoundError(normalizedOldId);
+  }
+  await assertWritableVectorDimension(normalizedTopicKey, table);
+
+  const oldMemory = await getMemoryById(normalizedTopicKey, normalizedOldId);
+  if (!oldMemory) {
+    throw buildMemoryNotFoundError(normalizedOldId);
+  }
+
+  let replacement = replacementId ? await getMemoryById(normalizedTopicKey, replacementId) : null;
+  let createdReplacement = false;
+  if (replacementId && !replacement) {
+    const crossTopic = await findMemoryByIdInOtherTopic(normalizedTopicKey, replacementId);
+    if (crossTopic) {
+      throw buildInvalidSupersedeError(`Supersede relationships are topic-local. Replacement memory '${replacementId}' belongs to topic '${crossTopic.topicKey}'.`);
+    }
+    throw buildMemoryNotFoundError(replacementId);
+  }
+  if (replacementId && (input.memoryType !== undefined || input.importance !== undefined || input.tags !== undefined || input.people !== undefined || input.confidence !== undefined || input.validFrom !== undefined)) {
+    throw buildInvalidSupersedeError('Replacement metadata options cannot be used together with newId.');
+  }
+
+  if (replacement && oldMemory.supersededBy.includes(replacement.id) && replacement.supersedes.includes(oldMemory.id)) {
+    return { changed: false, reason: 'relationship_already_exists', superseded: oldMemory, replacement };
+  }
+
+  const partialRelationship = replacement && (oldMemory.supersededBy.includes(replacement.id) || replacement.supersedes.includes(oldMemory.id));
+
+  if (!partialRelationship && (oldMemory.status === SUPERSEDED_MEMORY_STATUS || oldMemory.supersededBy.length > 0)) {
+    throw buildAlreadySupersededError(oldMemory);
+  }
+  if (!partialRelationship && oldMemory.status !== ACTIVE_MEMORY_STATUS) {
+    throw buildInvalidSupersedeError(`Only active memories can be superseded. Current status: ${oldMemory.status}.`);
+  }
+  if (replacement && replacement.status !== ACTIVE_MEMORY_STATUS) {
+    throw buildInvalidSupersedeError(`Replacement memory must be active. Current status: ${replacement.status}.`);
+  }
+
+  const oldValidFrom = oldMemory.validFrom ?? oldMemory.createdAt;
+  const oldValidFromTime = parseIsoTimestamp(oldValidFrom, 'old validFrom');
+  const requestedReplacementValidFrom = replacement ? undefined : (input.validFrom ?? new Date().toISOString());
+  if (requestedReplacementValidFrom) {
+    const requestedValidFromTime = parseIsoTimestamp(requestedReplacementValidFrom, 'validFrom');
+    if (requestedValidFromTime < oldValidFromTime) {
+      throw buildInvalidSupersedeError(`Replacement validFrom must be at or after the superseded memory validFrom (${oldValidFrom}).`);
+    }
+  }
+
+  if (!replacement) {
+    replacement = await storeMemory(normalizedTopicKey, {
+      content: replacementContent as string,
+      memoryType: input.memoryType,
+      importance: input.importance,
+      tags: input.tags,
+      people: input.people,
+      confidence: input.confidence,
+      validFrom: requestedReplacementValidFrom,
+      status: ACTIVE_MEMORY_STATUS,
+      supersedes: [oldMemory.id],
+      supersededBy: [],
+      validTo: null,
+    }, { allowLifecycleMutation: true });
+    createdReplacement = true;
+  }
+
+  const changedAt = new Date().toISOString();
+  const replacementValidFrom = replacement.validFrom ?? replacement.createdAt;
+  const replacementValidFromTime = parseIsoTimestamp(replacementValidFrom, 'validFrom');
+  if (replacementValidFromTime < oldValidFromTime) {
+    throw buildInvalidSupersedeError(`Replacement validFrom must be at or after the superseded memory validFrom (${oldValidFrom}).`);
+  }
+  const originalReplacement = replacement;
+  const nextOld: MemoryRecord = {
+    ...oldMemory,
+    status: SUPERSEDED_MEMORY_STATUS,
+    supersededBy: uniqueIds([...oldMemory.supersededBy, replacement.id]),
+    validTo: replacementValidFrom,
+    updatedAt: changedAt,
+    version: oldMemory.version + 1,
+  };
+  const nextReplacement: MemoryRecord = {
+    ...replacement,
+    status: ACTIVE_MEMORY_STATUS,
+    supersedes: uniqueIds([...replacement.supersedes, oldMemory.id]),
+    updatedAt: createdReplacement ? replacement.updatedAt : changedAt,
+    version: createdReplacement ? replacement.version : replacement.version + 1,
+  };
+
+  try {
+    if (!createdReplacement) {
+      await table.update({
+        where: `id = '${escapeSqlString(replacement.id)}'`,
+        values: buildLifecycleUpdateValues(nextReplacement),
+      });
+    }
+    await table.update({
+      where: `id = '${escapeSqlString(oldMemory.id)}'`,
+      values: buildLifecycleUpdateValues(nextOld),
+    });
+  } catch (error) {
+    const latestTable = await getReadyTopicTable(normalizedTopicKey);
+    if (createdReplacement) {
+      await latestTable?.delete(`id = '${escapeSqlString(replacement.id)}'`);
+    } else {
+      await latestTable?.update({
+        where: `id = '${escapeSqlString(originalReplacement.id)}'`,
+        values: buildLifecycleUpdateValues(originalReplacement),
+      });
+    }
+    throw error;
+  }
+
+  return {
+    changed: true,
+    superseded: (await getMemoryById(normalizedTopicKey, oldMemory.id)) ?? nextOld,
+    replacement: (await getMemoryById(normalizedTopicKey, replacement.id)) ?? nextReplacement,
+  };
 }
 
 export async function consolidateMemories(topicKey: string, input: ConsolidateMemoriesInput = {}) {
@@ -566,7 +865,12 @@ export async function consolidateMemories(topicKey: string, input: ConsolidateMe
     for (let inner = index + 1; inner < memories.length; inner += 1) {
       const left = memories[index];
       const right = memories[inner];
-      if (left.memoryType !== right.memoryType || left.memoryType === 'Reflection') {
+      if (
+        left.memoryType !== right.memoryType
+        || left.memoryType === 'Reflection'
+        || memoryParticipatesInSupersedeHistory(left)
+        || memoryParticipatesInSupersedeHistory(right)
+      ) {
         continue;
       }
       const pair = scorePair(left, right);
@@ -713,14 +1017,33 @@ export async function importTopic(
 
   let storedCount = 0;
   let skippedCount = 0;
+  const regeneratedIds = new Map<string, string>();
+  if (input.regenerateIds) {
+    importedMemories.forEach((memory) => {
+      regeneratedIds.set(memory.id, randomUUID());
+    });
+  }
   const existingMemories = (await listMemories(targetTopicKey, { limit: 1000, touch: false })).memories;
+  const planningMemories = [...existingMemories];
+  const resolvedIds = new Map<string, string>();
+  const skippedImports: Array<{ memory: MemoryRecord; targetId: string }> = [];
+  const pendingImports: Array<{ memory: MemoryRecord; targetId: string }> = [];
   for (const memory of importedMemories) {
-    const duplicated = existingMemories.some((existing) => existing.id === memory.id || scorePair(existing, memory).score >= (input.skipSimilar ?? 0.92));
-    if ((input.mode ?? 'merge') === 'merge' && duplicated) {
+    const targetId = input.regenerateIds ? (regeneratedIds.get(memory.id) ?? memory.id) : memory.id;
+    const candidateMemory = { ...memory, id: targetId };
+    const duplicate = planningMemories.find((existing) => existing.id === targetId || scorePair(existing, candidateMemory).score >= (input.skipSimilar ?? 0.92));
+    if ((input.mode ?? 'merge') === 'merge' && duplicate) {
+      resolvedIds.set(memory.id, duplicate.id);
+      skippedImports.push({ memory, targetId: duplicate.id });
       skippedCount += 1;
       continue;
     }
+    resolvedIds.set(memory.id, targetId);
+    planningMemories.push(candidateMemory);
+    pendingImports.push({ memory, targetId });
+  }
 
+  for (const { memory, targetId } of pendingImports) {
     const fields = prepareMemoryFields({
       content: memory.content,
       summary: memory.summary,
@@ -729,9 +1052,13 @@ export async function importTopic(
       tags: memory.tags,
       people: memory.people,
       status: memory.status,
+      supersedes: memory.supersedes.map((id) => resolvedIds.get(id) ?? regeneratedIds.get(id) ?? id),
+      supersededBy: memory.supersededBy.map((id) => resolvedIds.get(id) ?? regeneratedIds.get(id) ?? id),
       confidence: memory.confidence,
       sourceConversation: memory.sourceConversation,
       source: memory.source,
+      validFrom: memory.validFrom,
+      validTo: memory.validTo,
       accessCount: memory.accessCount,
       decay: memory.decay,
       version: memory.version,
@@ -740,7 +1067,7 @@ export async function importTopic(
       createdAt: memory.createdAt,
       updatedAt: memory.updatedAt,
       lastAccess: memory.lastAccess,
-      id: input.regenerateIds ? undefined : memory.id,
+      id: targetId,
     });
     const table = await getReadyTopicTable(targetTopicKey);
     if (table) {
@@ -750,6 +1077,31 @@ export async function importTopic(
     }
     existingMemories.push(toMemoryRecord(row as unknown as Record<string, unknown>));
     storedCount += 1;
+  }
+
+  const table = await getReadyTopicTable(targetTopicKey);
+  for (const skipped of skippedImports) {
+    const existing = await getMemoryById(targetTopicKey, skipped.targetId);
+    if (!existing) {
+      continue;
+    }
+    const remappedSupersedes = skipped.memory.supersedes.map((id) => resolvedIds.get(id) ?? regeneratedIds.get(id) ?? id);
+    const remappedSupersededBy = skipped.memory.supersededBy.map((id) => resolvedIds.get(id) ?? regeneratedIds.get(id) ?? id);
+    const next: MemoryRecord = {
+      ...existing,
+      supersedes: uniqueIds([...existing.supersedes, ...remappedSupersedes]),
+      supersededBy: uniqueIds([...existing.supersededBy, ...remappedSupersededBy]),
+      validFrom: existing.validFrom ?? skipped.memory.validFrom,
+      validTo: existing.validTo ?? skipped.memory.validTo,
+      updatedAt: new Date().toISOString(),
+      version: existing.version + 1,
+    };
+    if (table) {
+      await table.update({
+        where: `id = '${escapeSqlString(existing.id)}'`,
+        values: buildLifecycleUpdateValues(next),
+      });
+    }
   }
 
   return {
@@ -805,9 +1157,13 @@ export async function reindexTopic(topicKey: string, input: ReindexTopicInput = 
       tags: memory.tags,
       people: memory.people,
       status: memory.status,
+      supersedes: memory.supersedes,
+      supersededBy: memory.supersededBy,
       confidence: memory.confidence,
       sourceConversation: memory.sourceConversation,
       source: memory.source,
+      validFrom: memory.validFrom,
+      validTo: memory.validTo,
       accessCount: memory.accessCount,
       decay: memory.decay,
       version: memory.version,

@@ -5,13 +5,14 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createServer, formatHttpUrl, validateServeOptions } = require('../bin/lib/memory-server');
+const { createServer, formatHttpUrl, startServer, validateServeOptions } = require('../bin/lib/memory-server');
 
 const repoRoot = path.join(__dirname, '..');
 
 const record = {
   id: 'm1', topicKey: 'project', content: 'Ship the console', summary: 'Ship console',
   memoryType: 'Task', importance: 8, tier: 'long-term', tags: ['mvp'], people: [], status: 'active', confidence: 0.8,
+  supersedes: [], supersededBy: [], validFrom: '2026-01-01T00:00:00.000Z', validTo: null,
   source: 'test', sourceConversation: null, createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-02T00:00:00.000Z', lastAccess: '2026-01-02T00:00:00.000Z',
   accessCount: 2, version: 3, decay: 0.01,
@@ -50,6 +51,7 @@ function service(overrides = {}) {
       memories: [record],
     }),
     getMemory: async (_topic, id) => id === record.id ? record : null,
+    supersedeMemory: async () => ({ changed: true, superseded: { ...record, status: 'superseded', supersededBy: ['m2'], validTo: '2026-02-01T00:00:00.000Z' }, replacement: { ...record, id: 'm2', content: 'New', summary: 'New', supersedes: ['m1'], validFrom: '2026-02-01T00:00:00.000Z' } }),
     storeMemory: async () => record,
     updateMemory: async (_topic, id) => id === record.id ? record : null,
     deleteMemory: async (_topic, id) => id === record.id,
@@ -113,7 +115,7 @@ test('management detail returns the complete DTO and API misses stay JSON', asyn
   const detail = await fetch(`${base}/api/topics/project/memories/m1`);
   assert.equal(detail.status, 200);
   const body = await detail.json();
-  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tier', 'tags', 'people', 'status', 'confidence', 'source', 'sourceConversation', 'createdAt', 'updatedAt', 'lastAccess', 'accessCount', 'version', 'decay', 'embeddingModel', 'embeddingVersion']) {
+  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tier', 'tags', 'people', 'status', 'supersedes', 'supersededBy', 'confidence', 'source', 'sourceConversation', 'validFrom', 'validTo', 'createdAt', 'updatedAt', 'lastAccess', 'accessCount', 'version', 'decay', 'embeddingModel', 'embeddingVersion']) {
     assert.ok(Object.hasOwn(body.data, field), field);
   }
   assert.ok(!Object.hasOwn(body.data, 'embeddingProfile'));
@@ -192,8 +194,37 @@ test('list and search endpoints forward tier filters', async (t) => {
   assert.equal(search.status, 200);
 
   assert.deepEqual(calls, [
-    { kind: 'list', filter: { limit: 50, offset: 0, touch: false, tiers: ['working'], createdAfter: undefined, createdBefore: undefined, updatedAfter: undefined, updatedBefore: undefined } },
-    { kind: 'search', filter: { limit: 20, touch: false, tiers: ['long-term'], createdAfter: undefined, createdBefore: undefined, updatedAfter: undefined, updatedBefore: undefined } },
+    { kind: 'list', filter: { limit: 50, offset: 0, touch: false, status: undefined, tiers: ['working'], createdAfter: undefined, createdBefore: undefined, updatedAfter: undefined, updatedBefore: undefined } },
+    { kind: 'search', filter: { limit: 20, touch: false, status: undefined, tiers: ['long-term'], createdAfter: undefined, createdBefore: undefined, updatedAfter: undefined, updatedBefore: undefined } },
+  ]);
+});
+
+test('list and search endpoints forward status filters', async (t) => {
+  const calls = [];
+  const base = await withServer(t, {
+    service: service({
+      listMemories: async (_topic, filter) => {
+        calls.push({ kind: 'list', filter });
+        return { topicKey: 'project', total: 1, limit: 50, offset: 0, memories: [record] };
+      },
+      searchMemories: async (_topic, _query, filter) => {
+        calls.push({ kind: 'search', filter });
+        return { topicKey: 'project', query: 'ship', mode: 'hybrid', total: 1, memories: [record] };
+      },
+    }),
+    apiOnly: true,
+  });
+
+  await fetch(`${base}/api/topics/project/memories?status=active,superseded`);
+  await fetch(`${base}/api/topics/project/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ query: 'ship', status: ['active', 'superseded'] }),
+  });
+
+  assert.deepEqual(calls, [
+    { kind: 'list', filter: { limit: 50, offset: 0, touch: false, status: ['active', 'superseded'], tiers: undefined, createdAfter: undefined, createdBefore: undefined, updatedAfter: undefined, updatedBefore: undefined } },
+    { kind: 'search', filter: { limit: 20, touch: false, status: ['active', 'superseded'], tiers: undefined, createdAfter: undefined, createdBefore: undefined, updatedAfter: undefined, updatedBefore: undefined } },
   ]);
 });
 
@@ -230,6 +261,8 @@ test('rejects malformed memory fields before calling the service', async (t) => 
     { content: 'x', tags: 'tag' },
     { content: 'x', people: [3] },
     { content: 'x', source: [] },
+    { content: 'x', supersededBy: ['m2'] },
+    { content: 'x', validFrom: '2026-01-01T00:00:00.000Z' },
     { content: ['not', 'text'] },
   ];
   for (const body of invalidBodies) {
@@ -255,6 +288,30 @@ test('rejects malformed search and override fields as INVALID_INPUT', async (t) 
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: 'x', allowLowImportance: 'yes' }),
   });
   assert.equal(override.status, 400);
+});
+
+test('supersede lifecycle domain errors map to 409 instead of 500', async (t) => {
+  const invalidSupersede = Object.assign(new Error('status superseded is reserved for supersede-memory'), {
+    code: 'invalid_supersede',
+    details: { reason: 'status superseded is reserved for supersede-memory' },
+  });
+  const base = await withServer(t, {
+    service: service({
+      storeMemory: async () => { throw invalidSupersede; },
+      deleteMemory: async () => { throw invalidSupersede; },
+    }),
+    apiOnly: true,
+  });
+
+  const create = await fetch(`${base}/api/topics/project/memories`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: 'x', status: 'superseded' }),
+  });
+  assert.equal(create.status, 409);
+  assert.equal((await create.json()).error.code, 'invalid_supersede');
+
+  const remove = await fetch(`${base}/api/topics/project/memories/m1`, { method: 'DELETE' });
+  assert.equal(remove.status, 409);
+  assert.equal((await remove.json()).error.code, 'invalid_supersede');
 });
 
 test('upsert and batch only pass an explicit low-importance override', async (t) => {
@@ -444,4 +501,34 @@ test('daemon helper resolves an explicit daemon URL when the health endpoint is 
     delete process.env.CLI_MEMORY_DAEMON_URL;
     process.env.HOME = originalHome;
   }
+});
+
+test('server close keeps daemon metadata until the listener is actually closed', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-close-home-'));
+  const originalHome = process.env.HOME;
+  process.env.HOME = home;
+  const { readDaemonMetadata, clearDaemonMetadata } = require('../bin/lib/daemon');
+  t.after(async () => {
+    await clearDaemonMetadata();
+    process.env.HOME = originalHome;
+  });
+
+  const reserved = http.createServer();
+  await new Promise((resolve, reject) => { reserved.listen(0, '127.0.0.1', resolve); reserved.once('error', reject); });
+  const port = reserved.address().port;
+  await new Promise((resolve) => reserved.close(resolve));
+
+  const started = await startServer({ apiOnly: true, host: '127.0.0.1', port });
+  const originalClose = started.apiServer.close.bind(started.apiServer);
+  started.apiServer.close = (callback) => {
+    setTimeout(() => originalClose(callback), 50);
+    return started.apiServer;
+  };
+
+  assert.ok(await readDaemonMetadata());
+  const closing = started.close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(await readDaemonMetadata());
+  await closing;
+  assert.equal(await readDaemonMetadata(), null);
 });

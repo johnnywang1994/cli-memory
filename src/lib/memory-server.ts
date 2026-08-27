@@ -12,7 +12,7 @@ import { invokeTool } from './tool-registry';
 
 export type MemoryService = Pick<typeof memoryService,
   'listTopics' | 'storeMemory' | 'listMemories' | 'searchMemories' |
-  'getMemory' | 'deleteMemory' | 'deleteTopic' | 'updateMemory' |
+  'getMemory' | 'deleteMemory' | 'deleteTopic' | 'updateMemory' | 'supersedeMemory' |
   'migrateTopicSchema' | 'reindexTopic'>;
 
 export type DocsService = Pick<typeof docsService,
@@ -40,8 +40,8 @@ function ok(data: unknown) {
   return { success: true, data };
 }
 
-function fail(code: string, message: string) {
-  return { success: false, error: { code, message } };
+function fail(code: string, message: string, details: Record<string, unknown> = {}) {
+  return { success: false, error: { code, message, ...details } };
 }
 
 /** Complete UI DTO with legacy row fields retained for existing clients. */
@@ -59,9 +59,13 @@ export function toMemoryDto(m: MemoryRecord) {
     tags: m.tags,
     people: m.people,
     status: m.status,
+    supersedes: m.supersedes,
+    supersededBy: m.supersededBy,
     confidence: m.confidence,
     source: m.source,
     sourceConversation: m.sourceConversation,
+    validFrom: m.validFrom,
+    validTo: m.validTo,
     createdAt: m.createdAt,
     updatedAt: m.updatedAt,
     lastAccess: m.lastAccess,
@@ -78,9 +82,13 @@ export function toMemoryDto(m: MemoryRecord) {
       tags: m.tags,
       people: m.people,
       status: m.status,
+      supersedes: m.supersedes,
+      supersededBy: m.supersededBy,
       confidence: m.confidence,
       source: m.source,
       sourceConversation: m.sourceConversation,
+      validFrom: m.validFrom,
+      validTo: m.validTo,
       embeddingModel: m.embeddingModel,
       embeddingVersion: m.embeddingVersion,
     },
@@ -169,6 +177,11 @@ function memoryInput(body: unknown, requireContent: boolean) {
     invalid('metadata must be an object');
   }
   const merged = { ...(metadata as Record<string, unknown> | undefined), ...value };
+  for (const reserved of ['supersedes', 'supersededBy', 'validFrom', 'validTo']) {
+    if (merged[reserved] !== undefined) {
+      invalid(`${reserved} is reserved for supersede-memory`);
+    }
+  }
   const contentValue = value.content ?? value.text ?? (metadata as Record<string, unknown> | undefined)?.content;
   const content = validateString(contentValue, 'content', { nonempty: requireContent || contentValue !== undefined });
   if (requireContent && content === undefined) invalid('content is required');
@@ -239,6 +252,7 @@ export function createServer(options: ServerOptions = {}) {
     const page = readPageQuery(req);
     const result = await service.listMemories(req.params.topic, {
       ...page, touch: false,
+      status: readCsvQuery(req.query.status),
       tiers: readCsvQuery(req.query.tiers),
       createdAfter: req.query.createdAfter as string | undefined,
       createdBefore: req.query.createdBefore as string | undefined,
@@ -260,6 +274,7 @@ export function createServer(options: ServerOptions = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be an integer from 1 to 100');
     const result = await service.searchMemories(req.params.topic, query, {
       limit, touch: false,
+      status: validateStringArray(req.body?.status, 'status'),
       tiers: validateStringArray(req.body?.tiers, 'tiers'),
       createdAfter: req.body?.createdAfter,
       createdBefore: req.body?.createdBefore,
@@ -306,6 +321,7 @@ export function createServer(options: ServerOptions = {}) {
   app.get('/api/memory/table/:table/rows', asyncRoute(async (req, res) => {
     const result = await service.listMemories(req.params.table, {
       ...readPageQuery(req), touch: false,
+      status: readCsvQuery(req.query.status),
       createdAfter: req.query.createdAfter as string | undefined,
       createdBefore: req.query.createdBefore as string | undefined,
       updatedAfter: req.query.updatedAfter as string | undefined,
@@ -324,6 +340,7 @@ export function createServer(options: ServerOptions = {}) {
     const limit = validateNumber(req.body?.limit ?? 10, 'limit', 1, 100, true) as number;
     const result = await service.searchMemories(table, query, {
       limit, touch: false,
+      status: validateStringArray(req.body?.status, 'status'),
       createdAfter: req.body?.createdAfter,
       createdBefore: req.body?.createdBefore,
       updatedAfter: req.body?.updatedAfter,
@@ -435,10 +452,18 @@ export function createServer(options: ServerOptions = {}) {
   app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     const message = error instanceof Error ? error.message : String(error);
     const status = typeof error === 'object' && error && 'status' in error ? Number((error as { status?: unknown }).status) : 0;
+    const code = typeof error === 'object' && error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : undefined;
+    const details = typeof error === 'object' && error && 'details' in error && (error as { details?: unknown }).details && typeof (error as { details?: unknown }).details === 'object'
+      ? (error as { details: Record<string, unknown> }).details
+      : undefined;
     const validation = status === 400 || /required|must |invalid|importance|one of|empty|finite number|unexpected token/i.test(message);
     const schemaMigration = /requires schema migration/i.test(message);
-    res.status(validation ? 400 : schemaMigration ? 409 : 500).json(
-      fail(validation ? 'INVALID_INPUT' : schemaMigration ? 'SCHEMA_MIGRATION_REQUIRED' : 'INTERNAL_ERROR', message)
+    const memoryNotFound = code === 'memory_not_found';
+    const lifecycleConflict = code === 'invalid_supersede' || code === 'memory_already_superseded';
+    res.status(memoryNotFound ? 404 : lifecycleConflict ? 409 : validation ? 400 : schemaMigration ? 409 : 500).json(
+      fail(code ?? (validation ? 'INVALID_INPUT' : schemaMigration ? 'SCHEMA_MIGRATION_REQUIRED' : 'INTERNAL_ERROR'), message, details)
     );
   });
   return app;
@@ -526,8 +551,8 @@ export async function startServer(options: number | ServeOptions = {}) {
     closing = true;
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
-    await clearDaemonMetadata(process.pid);
     await Promise.all([closeHttp(apiServer), vite?.close()]);
+    await clearDaemonMetadata(process.pid);
   };
   const onSignal = () => { void close(); };
   process.once('SIGINT', onSignal);

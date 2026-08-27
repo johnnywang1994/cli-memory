@@ -48,6 +48,7 @@ function loadModules(env = {}) {
     provider: require('../bin/lib/memory-backend/provider'),
     db: require('../bin/lib/memory-backend/db'),
     memory: require('../bin/lib/memory'),
+    toolRegistry: require('../bin/lib/tool-registry'),
     server: require('../bin/lib/memory-server'),
   };
 }
@@ -267,6 +268,477 @@ test('retrieve-context prefers long-term anchors and only supplements with worki
     assert.deepEqual(longTermOnly.anchors.map((item) => item.tier), ['long-term']);
     assert.deepEqual(supplemented.anchors.map((item) => item.tier), ['long-term', 'working']);
     assert.deepEqual(workingOnly.anchors.map((item) => item.tier), ['working']);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede with new content preserves old memory history and default search returns only the active replacement', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+      tags: ['cli'],
+    });
+
+    const result = await memory.supersedeMemory('project', oldMemory.id, {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    assert.equal(result.changed, true);
+    assert.equal(result.superseded.id, oldMemory.id);
+    assert.equal(result.superseded.status, 'superseded');
+    assert.equal(result.superseded.content, oldMemory.content);
+    assert.deepEqual(result.superseded.supersededBy, [result.replacement.id]);
+    assert.equal(result.superseded.validTo, result.replacement.validFrom);
+    assert.equal(result.replacement.status, 'active');
+    assert.deepEqual(result.replacement.supersedes, [oldMemory.id]);
+
+    const normalSearch = await memory.searchMemories('project', 'preferred CLI tools', { touch: false });
+    const historicalSearch = await memory.searchMemories('project', 'preferred CLI tools', { touch: false, status: ['active', 'superseded'] });
+
+    assert.deepEqual(normalSearch.memories.map((item) => item.id), [result.replacement.id]);
+    assert.deepEqual(historicalSearch.memories.map((item) => item.id).sort(), [oldMemory.id, result.replacement.id].sort());
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede can link an existing active replacement without regenerating embeddings and is idempotent', async () => {
+  let embedCalls = 0;
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    embedCalls += 1;
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const replacement = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    const callsBeforeLink = embedCalls;
+    const linked = await memory.supersedeMemory('project', oldMemory.id, { newId: replacement.id });
+    assert.equal(embedCalls, callsBeforeLink);
+    assert.equal(linked.changed, true);
+    assert.deepEqual(linked.superseded.supersededBy, [replacement.id]);
+    assert.deepEqual(linked.replacement.supersedes, [oldMemory.id]);
+
+    const retried = await memory.supersedeMemory('project', oldMemory.id, { newId: replacement.id });
+    assert.equal(retried.changed, false);
+    assert.equal(retried.reason, 'relationship_already_exists');
+    assert.equal(embedCalls, callsBeforeLink);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede can repair a partial existing relationship on retry with newId', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory, db } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const replacement = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    const table = await db.getReadyTopicTable('project');
+    await table.update({
+      where: `id = '${replacement.id}'`,
+      values: { supersedesJson: JSON.stringify([oldMemory.id]) },
+    });
+
+    const repaired = await memory.supersedeMemory('project', oldMemory.id, { newId: replacement.id });
+    assert.equal(repaired.changed, true);
+    assert.deepEqual(repaired.superseded.supersededBy, [replacement.id]);
+    assert.deepEqual(repaired.replacement.supersedes, [oldMemory.id]);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede rejects self-supersede and branching from an already superseded memory', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const replacement = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    await assert.rejects(
+      () => memory.supersedeMemory('project', oldMemory.id, { newId: oldMemory.id }),
+      (error) => error && error.code === 'invalid_supersede'
+    );
+
+    await memory.supersedeMemory('project', oldMemory.id, { newId: replacement.id });
+    await assert.rejects(
+      () => memory.supersedeMemory('project', oldMemory.id, { content: 'The user prefers Rust for standalone CLI tools.', memoryType: 'Preference', importance: 9 }),
+      (error) => error && error.code === 'memory_already_superseded'
+    );
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede rejects cross-topic existing replacements and metadata overrides with newId', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const otherTopicReplacement = await memory.storeMemory('personal', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    await assert.rejects(
+      () => memory.supersedeMemory('project', oldMemory.id, { newId: otherTopicReplacement.id }),
+      (error) => error && error.code === 'invalid_supersede'
+    );
+
+    const sameTopicReplacement = await memory.storeMemory('project', {
+      content: 'The user prefers Rust for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+    await assert.rejects(
+      () => memory.supersedeMemory('project', oldMemory.id, { newId: sameTopicReplacement.id, importance: 7 }),
+      (error) => error && error.code === 'invalid_supersede'
+    );
+
+    await assert.rejects(
+      () => memory.supersedeMemory('project', oldMemory.id, { content: 'The user prefers Zig for standalone CLI tools.', memoryType: 'Preference', importance: 9, validFrom: '2000-01-01T00:00:00.000Z' }),
+      (error) => error && error.code === 'invalid_supersede'
+    );
+    const projectMemories = await memory.listMemories('project', { touch: false, status: ['active', 'superseded'] });
+    assert.equal(projectMemories.total, 2);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede rejects chronologically invalid replacements before inserting a new memory', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+      validFrom: '2099-01-01T00:00:00.000Z',
+    }, { allowLifecycleMutation: true });
+
+    await assert.rejects(
+      () => memory.supersedeMemory('project', oldMemory.id, { content: 'The user prefers Go for standalone CLI tools.', memoryType: 'Preference', importance: 9 }),
+      (error) => error && error.code === 'invalid_supersede'
+    );
+
+    const projectMemories = await memory.listMemories('project', { touch: false, status: ['active', 'superseded'] });
+    assert.equal(projectMemories.total, 1);
+    assert.equal(projectMemories.memories[0].id, oldMemory.id);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('merge rejects memories that participate in supersede history', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const replacement = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+    const duplicate = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    await memory.supersedeMemory('project', oldMemory.id, { newId: replacement.id });
+    await assert.rejects(
+      () => memory.mergeMemory('project', replacement.id, duplicate.id),
+      /participate in supersede history/i,
+    );
+    await assert.rejects(
+      () => memory.mergeMemory('project', duplicate.id, replacement.id, { status: 'superseded' }),
+      (error) => error && error.code === 'invalid_supersede'
+    );
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('generic store, update, and delete reject supersede lifecycle mutations', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory } = loadModules();
+    await assert.rejects(
+      () => memory.storeMemory('project', {
+        content: 'Invalid lifecycle injection',
+        memoryType: 'Fact',
+        importance: 8,
+        supersededBy: ['fake-id'],
+      }),
+      /Lifecycle fields are reserved/i,
+    );
+    await assert.rejects(
+      () => memory.storeMemory('project', {
+        content: 'Paused memory',
+        memoryType: 'Fact',
+        importance: 8,
+        status: 'paused',
+      }),
+      /status must be one of: active, completed/i,
+    );
+
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const replacement = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    await assert.rejects(
+      () => memory.updateMemory('project', oldMemory.id, { supersededBy: [replacement.id] }),
+      /Lifecycle fields are reserved/i,
+    );
+    await assert.rejects(
+      () => memory.updateMemory('project', oldMemory.id, { supersededBy: [] }),
+      /Lifecycle fields are reserved/i,
+    );
+
+    const result = await memory.supersedeMemory('project', oldMemory.id, { newId: replacement.id });
+    await assert.rejects(
+      () => memory.updateMemory('project', result.superseded.id, { status: 'active' }),
+      /participate in supersede history/i,
+    );
+    await assert.rejects(
+      () => memory.deleteMemory('project', result.superseded.id),
+      /participate in supersede history/i,
+    );
+    await assert.rejects(
+      () => memory.deleteMemory('project', result.replacement.id),
+      /participate in supersede history/i,
+    );
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede rolls back a newly created replacement when the old-memory update fails', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory, db } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+
+    const table = await db.getReadyTopicTable('project');
+    const prototype = Object.getPrototypeOf(table);
+    const originalUpdate = prototype.update;
+    prototype.update = async function updateWithFailure(...args) {
+      const where = args[0]?.where;
+      if (typeof where === 'string' && where.includes(oldMemory.id)) {
+        throw new Error('simulated old-memory update failure');
+      }
+      return originalUpdate.apply(this, args);
+    };
+
+    try {
+      await assert.rejects(
+        () => memory.supersedeMemory('project', oldMemory.id, { content: 'The user prefers Go for standalone CLI tools.', memoryType: 'Preference', importance: 9 }),
+        /simulated old-memory update failure/
+      );
+    } finally {
+      prototype.update = originalUpdate;
+    }
+
+    const memories = await memory.listMemories('project', { touch: false, status: ['active', 'superseded'] });
+    assert.equal(memories.total, 1);
+    assert.equal(memories.memories[0].id, oldMemory.id);
+    assert.equal(memories.memories[0].status, 'active');
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede rolls back an existing replacement lifecycle when the old-memory update fails', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory, db } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const replacement = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    const table = await db.getReadyTopicTable('project');
+    const prototype = Object.getPrototypeOf(table);
+    const originalUpdate = prototype.update;
+    let updateCalls = 0;
+    prototype.update = async function updateWithFailure(...args) {
+      updateCalls += 1;
+      const where = args[0]?.where;
+      if (updateCalls >= 2 && typeof where === 'string' && where.includes(oldMemory.id)) {
+        throw new Error('simulated existing-replacement old-memory update failure');
+      }
+      return originalUpdate.apply(this, args);
+    };
+
+    try {
+      await assert.rejects(
+        () => memory.supersedeMemory('project', oldMemory.id, { newId: replacement.id }),
+        /simulated existing-replacement old-memory update failure/
+      );
+    } finally {
+      prototype.update = originalUpdate;
+    }
+
+    const memories = await memory.listMemories('project', { touch: false, status: ['active', 'superseded'] });
+    const repairedOld = memories.memories.find((item) => item.id === oldMemory.id);
+    const repairedReplacement = memories.memories.find((item) => item.id === replacement.id);
+    assert.equal(repairedOld.status, 'active');
+    assert.deepEqual(repairedOld.supersededBy, []);
+    assert.equal(repairedReplacement.status, 'active');
+    assert.deepEqual(repairedReplacement.supersedes, []);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('supersede-memory tool matches the shared lifecycle implementation', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory, toolRegistry } = loadModules();
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+
+    const result = await toolRegistry.invokeTool('supersede-memory', {
+      topicKey: 'project',
+      oldId: oldMemory.id,
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+
+    assert.equal(result.changed, true);
+    assert.equal(result.superseded.status, 'superseded');
+    assert.equal(result.replacement.status, 'active');
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('schema migration initializes supersede lifecycle defaults without rewriting embeddings', async () => {
+  const restoreFetch = withFetchStub(async () => {
+    throw new Error('migration should not regenerate embeddings');
+  });
+  try {
+    const loaded = loadModules();
+    const tableName = `${loaded.config.TABLE_PREFIX}${Buffer.from('legacy-topic', 'utf8').toString('hex')}`;
+    const db = await loaded.db.getDb();
+    await db.createTable(tableName, [{
+      id: 'legacy-1',
+      topicKey: 'legacy-topic',
+      content: 'Legacy memory content',
+      createdAt: '2026-01-10T10:00:00.000Z',
+      updatedAt: '2026-01-10T10:00:00.000Z',
+      tagsJson: '[]',
+      vector: [1, 2],
+    }], { mode: 'create' });
+
+    const result = await loaded.memory.migrateTopicSchema('legacy-topic');
+    assert.equal(result.migrated, true);
+
+    const migrated = await loaded.memory.getMemory('legacy-topic', 'legacy-1', false);
+    assert.equal(migrated.status, 'active');
+    assert.deepEqual(migrated.supersedes, []);
+    assert.deepEqual(migrated.supersededBy, []);
+    assert.equal(migrated.validFrom, '2026-01-10T10:00:00.000Z');
+    assert.equal(migrated.validTo, null);
+    const table = await loaded.db.getReadyTopicTable('legacy-topic');
+    const vectors = await table.query().select(['vector']).limit(1).toArray();
+    assert.deepEqual(Array.from(vectors[0].vector), [1, 2]);
   } finally {
     restoreFetch();
   }
@@ -534,6 +1006,14 @@ test('import regenerates vectors under the active embedding config for legacy an
     await target.memory.importTopic(modernExport, { topicKey: 'imported-modern' });
     await target.memory.importTopic(legacyExport, { topicKey: 'imported-legacy' });
 
+    const superseded = await source.memory.supersedeMemory('source', stored.id, {
+      content: 'How to invalidate the cache after configuration changes in the new service layout.',
+      memoryType: 'Decision',
+      importance: 8,
+    });
+    const chainExport = await source.memory.exportTopic('source');
+    await target.memory.importTopic(chainExport, { topicKey: 'imported-chain', regenerateIds: true });
+
     const [modernImported] = (await target.memory.listMemories('imported-modern', { limit: 10, touch: false })).memories;
     const [legacyImported] = (await target.memory.listMemories('imported-legacy', { limit: 10, touch: false })).memories;
     for (const imported of [modernImported, legacyImported]) {
@@ -541,6 +1021,56 @@ test('import regenerates vectors under the active embedding config for legacy an
       assert.equal(imported.embeddingVersion, 'target-v2');
       assert.ok(!Object.hasOwn(imported, 'embeddingProfile'));
     }
+
+    const importedChain = (await target.memory.listMemories('imported-chain', { limit: 10, touch: false, status: ['active', 'superseded'] })).memories;
+    const importedOld = importedChain.find((item) => item.status === 'superseded');
+    const importedNew = importedChain.find((item) => item.status === 'active' && item.supersedes.length > 0);
+    assert.ok(importedOld);
+    assert.ok(importedNew);
+    assert.deepEqual(importedOld.supersededBy, [importedNew.id]);
+    assert.deepEqual(importedNew.supersedes, [importedOld.id]);
+    assert.notEqual(importedOld.id, superseded.superseded.id);
+    assert.notEqual(importedNew.id, superseded.replacement.id);
+
+    await target.memory.storeMemory('imported-partial', {
+      content: superseded.replacement.content,
+      summary: superseded.replacement.summary,
+      memoryType: superseded.replacement.memoryType,
+      importance: superseded.replacement.importance,
+      tags: superseded.replacement.tags,
+      people: superseded.replacement.people,
+    });
+    await target.memory.importTopic(chainExport, { topicKey: 'imported-partial', mode: 'merge' });
+    const importedPartial = (await target.memory.listMemories('imported-partial', { limit: 10, touch: false, status: ['active', 'superseded'] })).memories;
+    const partialOld = importedPartial.find((item) => item.status === 'superseded');
+    const partialExistingReplacement = importedPartial.find((item) => item.status === 'active' && item.content === superseded.replacement.content);
+    assert.ok(partialOld);
+    assert.ok(partialExistingReplacement);
+    assert.deepEqual(partialOld.supersededBy, [partialExistingReplacement.id]);
+    assert.deepEqual(partialExistingReplacement.supersedes, [partialOld.id]);
+
+    await target.memory.storeMemory('imported-completed', {
+      content: 'Completed task already present',
+      memoryType: 'Task',
+      importance: 8,
+      status: 'completed',
+    });
+    const completedDuplicate = {
+      topicKey: 'imported-completed',
+      memories: [{
+        ...modernImported,
+        id: 'completed-1',
+        content: 'Completed task already present',
+        summary: 'Completed task already present',
+        memoryType: 'Task',
+        status: 'completed',
+        supersedes: [],
+        supersededBy: [],
+      }],
+    };
+    const completedImport = await target.memory.importTopic(completedDuplicate, { topicKey: 'imported-completed', mode: 'merge' });
+    assert.equal(completedImport.storedCount, 0);
+    assert.equal(completedImport.skippedCount, 1);
   } finally {
     restoreFetch();
   }
@@ -770,7 +1300,7 @@ test('fixed multilingual retrieval formatting supports cross-lingual vector retr
   }
 });
 
-test('cli exposes the reindex tool and command surface', () => {
+test('cli exposes the reindex and supersede tool surfaces', () => {
   const env = {
     ...process.env,
     MEMORY_LANCEDB_URI: fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-cli-')),
@@ -786,6 +1316,14 @@ test('cli exposes the reindex tool and command surface', () => {
   assert.equal(tools.status, 0, tools.stderr);
   const toolsJson = JSON.parse(tools.stdout);
   assert.equal(toolsJson.tools[0]?.name, 'reindex-topic');
+
+  const supersedeTool = spawnSync(process.execPath, ['bin/cli-memory.js', 'tools', 'supersede-memory'], {
+    cwd: repoRoot,
+    env,
+    encoding: 'utf-8',
+  });
+  assert.equal(supersedeTool.status, 0, supersedeTool.stderr);
+  assert.equal(JSON.parse(supersedeTool.stdout).tools[0]?.name, 'supersede-memory');
 
   const reindex = spawnSync(process.execPath, ['bin/cli-memory.js', 'reindex', '--topic', 'empty-topic', '--mode', 'stale'], {
     cwd: repoRoot,

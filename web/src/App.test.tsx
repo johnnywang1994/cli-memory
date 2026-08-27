@@ -8,8 +8,8 @@ const renderApp = (initialPath = '/') => render(<MemoryRouter initialEntries={[i
 
 const memory = (topic: string): Memory => ({
   id: topic, topic, topicKey: topic, content: `${topic} content`, summary: `${topic} memory`,
-  memoryType: 'Fact', importance: 8, tier: 'long-term', tags: [], people: [], status: 'active', confidence: 0.8,
-  source: null, sourceConversation: null, createdAt: '', updatedAt: '', lastAccess: '', accessCount: 0, version: 1, decay: 0.01,
+  memoryType: 'Fact', importance: 8, tier: 'long-term', tags: [], people: [], status: 'active', supersedes: [], supersededBy: [], confidence: 0.8,
+  source: null, sourceConversation: null, validFrom: '', validTo: null, createdAt: '', updatedAt: '', lastAccess: '', accessCount: 0, version: 1, decay: 0.01,
 });
 const response = (data: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify({ success: status < 400, data }), { status, headers: { 'content-type': 'application/json' } }));
 const embedding = { backend: 'transformers', embeddingModel: 'onnx-community/embeddinggemma-300m-ONNX', embeddingVersion: 'v1', dimension: 768 } as const;

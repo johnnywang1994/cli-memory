@@ -16,8 +16,8 @@ test('allows editing an existing low-importance memory', async () => {
   const submit = vi.fn().mockResolvedValue(undefined);
   const memory = {
     id: 'm1', topic: 'project', topicKey: 'project', content: 'Existing', summary: 'Existing',
-    memoryType: 'Fact', importance: 2, tier: 'working', tags: [], people: [], status: 'active', confidence: 0.8,
-    source: null, sourceConversation: null, createdAt: '', updatedAt: '', lastAccess: '', accessCount: 0, version: 1, decay: 0.01,
+    memoryType: 'Fact', importance: 2, tier: 'working', tags: [], people: [], status: 'active', supersedes: [], supersededBy: [], confidence: 0.8,
+    source: null, sourceConversation: null, validFrom: '', validTo: null, createdAt: '', updatedAt: '', lastAccess: '', accessCount: 0, version: 1, decay: 0.01,
   } satisfies Memory;
   render(<MemoryForm memory={memory} onSubmit={submit} onCancel={() => {}} />);
   expect(screen.getByLabelText('Importance')).toHaveAttribute('min', '0');

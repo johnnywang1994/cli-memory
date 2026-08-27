@@ -33,9 +33,13 @@ export const MEMORY_SELECT_COLUMNS = [
   'tagsJson',
   'peopleJson',
   'status',
+  'supersedesJson',
+  'supersededByJson',
   'confidence',
   'sourceConversation',
   'source',
+  'validFrom',
+  'validTo',
   'createdAt',
   'updatedAt',
   'lastAccess',
@@ -54,8 +58,13 @@ const REQUIRED_FIELDS: Array<lancedb.AddColumnsSql> = [
   { name: 'peopleJson', valueSql: "'[]'" },
   { name: 'peopleText', valueSql: "''" },
   { name: 'status', valueSql: `'${DEFAULT_STATUS}'` },
+  { name: 'supersedesJson', valueSql: "'[]'" },
+  { name: 'supersededByJson', valueSql: "'[]'" },
   { name: 'confidence', valueSql: `${DEFAULT_CONFIDENCE}` },
   { name: 'sourceConversation', valueSql: 'NULL' },
+  { name: 'source', valueSql: "''" },
+  { name: 'validFrom', valueSql: "coalesce(createdAt, '')" },
+  { name: 'validTo', valueSql: "''" },
   { name: 'lastAccess', valueSql: "coalesce(updatedAt, createdAt, '')" },
   { name: 'accessCount', valueSql: '0' },
   { name: 'decay', valueSql: `${DEFAULT_DECAY}` },
@@ -187,6 +196,10 @@ function parsePeople(value: unknown): string[] {
   return parseTags(value);
 }
 
+function parseIdList(value: unknown): string[] {
+  return parseTags(value);
+}
+
 function parseString(value: unknown, fallback = ''): string {
   if (typeof value === 'string') {
     return value;
@@ -244,9 +257,13 @@ function buildMigratedValues(row: Record<string, unknown>) {
       : Number(inferredImportance ?? DEFAULT_IMPORTANCE)
   );
   const status = normalizeStatus(parseString(row.status, DEFAULT_STATUS));
+  const supersedes = normalizeTags(parseIdList((row as Record<string, unknown>).supersedesJson));
+  const supersededBy = normalizeTags(parseIdList((row as Record<string, unknown>).supersededByJson));
   const confidence = normalizeConfidence(parseNumber(row.confidence, DEFAULT_CONFIDENCE));
   const sourceConversation = parseNullableString(row.sourceConversation);
   const createdAt = parseString(row.createdAt, new Date().toISOString());
+  const validFrom = parseString((row as Record<string, unknown>).validFrom, createdAt);
+  const validTo = parseNullableString((row as Record<string, unknown>).validTo);
   const updatedAt = parseString(row.updatedAt, createdAt);
   const lastAccess = parseString(row.lastAccess, updatedAt);
   const accessCount = normalizeAccessCount(parseNumber(row.accessCount, 0));
@@ -262,8 +279,12 @@ function buildMigratedValues(row: Record<string, unknown>) {
     peopleJson: JSON.stringify(people),
     peopleText: makeDelimitedText(people),
     status,
+    supersedesJson: JSON.stringify(supersedes),
+    supersededByJson: JSON.stringify(supersededBy),
     confidence,
     sourceConversation,
+    validFrom,
+    validTo: validTo ?? '',
     lastAccess,
     accessCount,
     decay,
@@ -334,9 +355,13 @@ function buildRecreatedRow(topicKey: string, row: Record<string, unknown>): Memo
     peopleJson: migrated.peopleJson,
     peopleText: migrated.peopleText,
     status: migrated.status,
+    supersedesJson: migrated.supersedesJson,
+    supersededByJson: migrated.supersededByJson,
     confidence: migrated.confidence,
     sourceConversation: migrated.sourceConversation ?? '',
     source: parseNullableString(row.source) ?? '',
+    validFrom: migrated.validFrom,
+    validTo: migrated.validTo ?? '',
     createdAt,
     updatedAt,
     lastAccess,
@@ -451,9 +476,13 @@ export function toMemoryRecord(row: Record<string, unknown>): MemoryRecord {
     tags: parseTags(row.tagsJson),
     people: parsePeople(row.peopleJson),
     status: normalizeStatus(parseString(row.status, DEFAULT_STATUS)),
+    supersedes: parseIdList(row.supersedesJson),
+    supersededBy: parseIdList(row.supersededByJson),
     confidence: normalizeConfidence(parseNumber(row.confidence, DEFAULT_CONFIDENCE)),
     sourceConversation: parseNullableString(row.sourceConversation),
     source: parseNullableString(row.source),
+    validFrom: parseNullableString(row.validFrom),
+    validTo: parseNullableString(row.validTo),
     createdAt: String(row.createdAt ?? ''),
     updatedAt: String(row.updatedAt ?? ''),
     lastAccess: parseString(row.lastAccess, String(row.updatedAt ?? '')),

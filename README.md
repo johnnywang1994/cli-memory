@@ -50,6 +50,7 @@ cli-memory search "warm water" --topic health
 cli-memory list --topic health --limit 10
 cli-memory list --topic health --tiers long-term
 cli-memory retrieve-context "health preferences" --topic health
+cli-memory supersede mem_001 "The user now prefers cold water" --topic health --memory-type Preference --importance 8
 ```
 
 ### 2. Call it from agents and tools
@@ -58,6 +59,7 @@ cli-memory retrieve-context "health preferences" --topic health
 cli-memory tools
 cli-memory call store-memory '{"topicKey":"health","content":"Prefers warm water","memoryType":"Preference","importance":8}'
 cli-memory call search-memories '{"topicKey":"health","query":"warm water","limit":5}'
+cli-memory call supersede-memory '{"topicKey":"health","oldId":"mem_001","content":"The user now prefers cold water","memoryType":"Preference","importance":8}'
 ```
 
 ### 3. Index documents
@@ -136,6 +138,18 @@ If a topic or docs collection contains legacy or incompatible vectors, responses
 This keeps more short- and mid-term context available without mixing everything into durable memory. Use `--tiers working` or `--tiers long-term` on `list` and `search` when you want to narrow results.
 
 `retrieve-context` prefers `long-term` by default and only pulls from `working` when it needs extra context.
+
+## History-preserving changes
+
+When a fact or preference changed over time, use `supersede` instead of `update`.
+
+- `update`: same memory, corrected wording
+- `merge`: duplicate memories
+- `supersede`: old memory was valid, but a newer memory is now current
+
+Normal semantic search returns `active` memories by default, so superseded memories stay historical unless you explicitly ask for them with `--status active,superseded`.
+Generic `store` and `update` do not mark memories as `superseded`; that lifecycle transition is reserved for `supersede`.
+For ordinary current-state records, generic writes accept `status` values like `active` and `completed`.
 
 ## Advanced docs
 

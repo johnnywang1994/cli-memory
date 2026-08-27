@@ -1,6 +1,8 @@
 export const MEMORY_TYPE_VALUES = ['Preference', 'Fact', 'Relationship', 'Goal', 'Decision', 'Task', 'Reflection'] as const;
 export const MEMORY_TIER_VALUES = ['working', 'long-term'] as const;
 export const LONG_TERM_IMPORTANCE_THRESHOLD = 7;
+export const ACTIVE_MEMORY_STATUS = 'active';
+export const SUPERSEDED_MEMORY_STATUS = 'superseded';
 
 export type MemoryTier = typeof MEMORY_TIER_VALUES[number];
 
@@ -16,9 +18,13 @@ export type MemoryRow = {
   peopleJson: string;
   peopleText: string;
   status: string;
+  supersedesJson: string;
+  supersededByJson: string;
   confidence: number;
   sourceConversation: string | null;
   source: string | null;
+  validFrom: string;
+  validTo: string | null;
   createdAt: string;
   updatedAt: string;
   lastAccess: string;
@@ -42,9 +48,13 @@ export type MemoryRecord = {
   tags: string[];
   people: string[];
   status: string;
+  supersedes: string[];
+  supersededBy: string[];
   confidence: number;
   sourceConversation: string | null;
   source: string | null;
+  validFrom: string | null;
+  validTo: string | null;
   createdAt: string;
   updatedAt: string;
   lastAccess: string;
