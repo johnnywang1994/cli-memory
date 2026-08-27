@@ -1,4 +1,8 @@
 export const MEMORY_TYPE_VALUES = ['Preference', 'Fact', 'Relationship', 'Goal', 'Decision', 'Task', 'Reflection'] as const;
+export const MEMORY_TIER_VALUES = ['working', 'long-term'] as const;
+export const LONG_TERM_IMPORTANCE_THRESHOLD = 7;
+
+export type MemoryTier = typeof MEMORY_TIER_VALUES[number];
 
 export type MemoryRow = {
   id: string;
@@ -34,6 +38,7 @@ export type MemoryRecord = {
   summary: string;
   memoryType: string;
   importance: number;
+  tier: MemoryTier;
   tags: string[];
   people: string[];
   status: string;
@@ -56,6 +61,7 @@ export type MemoryRecord = {
 
 export type MemoryFilterInput = {
   memoryTypes?: string[];
+  tiers?: string[];
   tags?: string[];
   people?: string[];
   status?: string[];

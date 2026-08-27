@@ -1,6 +1,6 @@
 import { FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ApiError, api, EmbeddingRuntime, EmbeddingStatus, Memory, MemoryInput, MemoryListResult, MemorySearchResult, VectorCompatibility, setApiKey, Topic } from '../api';
+import { ApiError, api, EmbeddingRuntime, EmbeddingStatus, Memory, MemoryInput, MemoryListResult, MemorySearchResult, type MemoryTierFilter, VectorCompatibility, setApiKey, Topic } from '../api';
 import { MemoryForm } from '../components/MemoryForm';
 import { KeyScreen } from '../components/KeyScreen';
 
@@ -11,6 +11,7 @@ export default function MemoryPage() {
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
   const [query, setQuery] = useState('');
+  const [tierFilter, setTierFilter] = useState<MemoryTierFilter>('all');
   const [selected, setSelected] = useState<Memory>();
   const [formMode, setFormMode] = useState<'create' | 'edit' | null>(null);
   const [newTopic, setNewTopic] = useState('');
@@ -26,6 +27,7 @@ export default function MemoryPage() {
   const requestRef = useRef<{ sequence: number; controller?: AbortController }>({ sequence: 0 });
   const dialogRef = useRef<HTMLElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const tierFilterRef = useRef<MemoryTierFilter>('all');
 
   const handleError = useCallback((value: unknown) => {
     if (value instanceof ApiError && value.status === 401) setNeedsKey(true);
@@ -48,7 +50,10 @@ export default function MemoryPage() {
       setNeedsKey(false); setError('');
     } catch (e) { handleError(e); } finally { setLoading(false); }
   }, [handleError]);
-  const loadRows = useCallback(async (nextOffset = 0, targetTopic = topic) => {
+  useEffect(() => {
+    tierFilterRef.current = tierFilter;
+  }, [tierFilter]);
+  const loadRows = useCallback(async (nextOffset = 0, targetTopic?: string) => {
     if (!targetTopic) { setRows([]); setTotal(0); return; }
     requestRef.current.controller?.abort();
     const controller = new AbortController();
@@ -56,15 +61,54 @@ export default function MemoryPage() {
     requestRef.current.controller = controller;
     setLoading(true); setError('');
     try {
-      const result = await api.list(targetTopic, nextOffset, controller.signal);
+      const result = await api.list(targetTopic, nextOffset, tierFilterRef.current, controller.signal);
       if (sequence !== requestRef.current.sequence) return;
       applyMemoryResult(result, nextOffset);
     } catch (e) {
       if (!(e instanceof DOMException && e.name === 'AbortError') && sequence === requestRef.current.sequence) handleError(e);
     } finally { if (sequence === requestRef.current.sequence) setLoading(false); }
-  }, [topic, handleError]);
+  }, [handleError]);
+  const runSearch = useCallback(async (queryValue: string, targetTopic?: string) => {
+    if (!queryValue.trim() || !targetTopic) return;
+
+    requestRef.current.controller?.abort();
+    const controller = new AbortController();
+    const sequence = ++requestRef.current.sequence;
+    requestRef.current.controller = controller;
+    setLoading(true);
+    try {
+      const result = await api.search(targetTopic, queryValue, tierFilter, controller.signal);
+      if (sequence !== requestRef.current.sequence) return;
+      applyMemoryResult(result, 0);
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'AbortError') && sequence === requestRef.current.sequence) handleError(e);
+    } finally { if (sequence === requestRef.current.sequence) setLoading(false); }
+  }, [tierFilter, handleError]);
   useEffect(() => { void loadTopics(); }, [loadTopics]);
-  useEffect(() => { setSelected(undefined); setQuery(''); setVectorCompatibility(undefined); setReindexHint(''); setSchemaMigrationRequired(false); void loadRows(0); }, [topic, loadRows]);
+  useEffect(() => {
+    setSelected(undefined);
+    setQuery('');
+    setVectorCompatibility(undefined);
+    setReindexHint('');
+    setSchemaMigrationRequired(false);
+    void loadRows(0, topic);
+  }, [topic, loadRows]);
+  useEffect(() => {
+    if (!topic) {
+      return;
+    }
+
+    setSelected(undefined);
+    setVectorCompatibility(undefined);
+    setReindexHint('');
+    setSchemaMigrationRequired(false);
+    if (query.trim()) {
+      void runSearch(query, topic);
+      return;
+    }
+
+    void loadRows(0, topic);
+  }, [tierFilter]);
   useEffect(() => () => requestRef.current.controller?.abort(), []);
   useEffect(() => {
     let active = true;
@@ -118,22 +162,11 @@ export default function MemoryPage() {
   };
 
   const search = async (event: FormEvent) => {
-    event.preventDefault(); if (!query.trim() || !topic) return;
-    requestRef.current.controller?.abort();
-    const controller = new AbortController();
-    const sequence = ++requestRef.current.sequence;
-    requestRef.current.controller = controller;
-    const targetTopic = topic;
-    setLoading(true);
-    try {
-      const result = await api.search(targetTopic, query, controller.signal);
-      if (sequence !== requestRef.current.sequence) return;
-      applyMemoryResult(result, 0);
-    } catch (e) {
-      if (!(e instanceof DOMException && e.name === 'AbortError') && sequence === requestRef.current.sequence) handleError(e);
-    } finally { if (sequence === requestRef.current.sequence) setLoading(false); }
+    event.preventDefault();
+    if (!query.trim() || !topic) return;
+    await runSearch(query, topic);
   };
-  const clearSearch = () => { setQuery(''); void loadRows(0); };
+  const clearSearch = () => { setQuery(''); void loadRows(0, topic); };
   const migrateSchema = async () => {
     if (!topic) return;
     setMaintenanceLoading(true);
@@ -203,7 +236,7 @@ export default function MemoryPage() {
       <button className="forget quiet" onClick={() => { setApiKey(''); location.reload(); }}>Forget API key</button>
     </aside>
     <main>
-      <header className="workspace-head"><div><span className="eyebrow">Topic</span><h2>{topic || 'No topics yet'}</h2><p>{total} {query ? 'search results' : 'memories'}{topic && ` in ${topic}`}</p></div>{topic && <button className="danger quiet" onClick={removeTopic}>Delete topic</button>}</header>
+       <header className="workspace-head"><div><span className="eyebrow">Topic</span><h2>{topic || 'No topics yet'}</h2><p>{total} {query ? 'search results' : 'memories'}{topic && ` in ${topic}`}</p></div>{topic && <button className="danger quiet" onClick={removeTopic}>Delete topic</button>}</header>
       {error && <div className="alert" role="alert">{error} <button className="quiet" onClick={() => { setError(''); void loadTopics(); }}>Retry</button></div>}
       {topic && (schemaMigrationRequired || vectorCompatibility) && <div className="alert" role="status">
         {schemaMigrationRequired
@@ -216,9 +249,9 @@ export default function MemoryPage() {
               <button disabled={maintenanceLoading} onClick={() => void reindexTopic()}>{maintenanceLoading ? 'Reindexing…' : 'Reindex stale vectors'}</button>
             </>}
       </div>}
-      {topic && <form className="search" onSubmit={search}><label className="sr-only" htmlFor="search">Search this topic</label><input id="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={`Search ${topic} only`} /><button>Search</button>{query && <button type="button" className="quiet" onClick={clearSearch}>Clear</button>}</form>}
+      {topic && <form className="search" onSubmit={search}><label className="sr-only" htmlFor="search">Search this topic</label><input id="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={`Search ${topic} only`} /><label className="sr-only" htmlFor="tier-filter">Filter by tier</label><select id="tier-filter" value={tierFilter} onChange={(e) => setTierFilter(e.target.value as MemoryTierFilter)}><option value="all">All tiers</option><option value="long-term">Long-term</option><option value="working">Working</option></select><button>Search</button>{query && <button type="button" className="quiet" onClick={clearSearch}>Clear</button>}</form>}
       <section className="records" aria-busy={loading}>
-        {loading ? <p className="empty">Reading memory index…</p> : rows.length === 0 ? <div className="empty"><b>{query ? 'No matching memories' : 'This topic is empty'}</b><span>{query ? 'Try a more specific phrase or clear search.' : 'Create the first durable record.'}</span></div> : rows.map((memory) => <button className="record" key={memory.id} onClick={() => openDialog(() => setSelected(memory))}><div><span className="type">{memory.memoryType}</span><time>{formatDate(memory.updatedAt)}</time></div><h3>{memory.summary}</h3><p>{memory.content}</p><footer><span>Importance {memory.importance}</span><span>{memory.tags.slice(0, 3).join(' · ') || 'untagged'}</span></footer></button>)}
+        {loading ? <p className="empty">Reading memory index…</p> : rows.length === 0 ? <div className="empty"><b>{query ? 'No matching memories' : 'This topic is empty'}</b><span>{query ? 'Try a more specific phrase or clear search.' : 'Create the first record.'}</span></div> : rows.map((memory) => <button className="record" key={memory.id} onClick={() => openDialog(() => setSelected(memory))}><div><span className="type">{memory.memoryType}</span><time>{formatDate(memory.updatedAt)}</time></div><h3>{memory.summary}</h3><p>{memory.content}</p><footer><span>{memory.tier} · importance {memory.importance}</span><span>{memory.tags.slice(0, 3).join(' · ') || 'untagged'}</span></footer></button>)}
       </section>
       {!query && total > 50 && <div className="pagination"><button disabled={offset === 0} onClick={() => void loadRows(Math.max(0, offset - 50))}>Previous</button><span>{offset + 1}–{Math.min(offset + 50, total)} of {total}</span><button disabled={offset + 50 >= total} onClick={() => void loadRows(offset + 50)}>Next</button></div>}
     </main>
@@ -230,11 +263,65 @@ export default function MemoryPage() {
 
 function EmbeddingCard({ runtime, status }: { runtime?: EmbeddingRuntime; status?: EmbeddingStatus }) {
   if (!runtime && !status) return null;
-  return <div className="runtime-card"><span className="eyebrow">Embedding</span><strong>{runtime?.backend ?? status?.backend}</strong><span>{runtime?.embeddingModel ?? status?.embeddingModel}</span>{runtime ? <small>{runtime.dimension}d</small> : <small>{status?.message}{typeof status?.progress === 'number' ? ` ${Math.round(status.progress * 100)}%` : ''}</small>}{status?.file && status.state === 'loading' && <small>{status.file}</small>}{status?.state === 'error' && status.error && <small>{status.error}</small>}</div>;
+
+  const backend = runtime?.backend ?? status?.backend;
+  const model = runtime?.embeddingModel ?? status?.embeddingModel;
+  const progress = typeof status?.progress === 'number' ? ` ${Math.round(status.progress * 100)}%` : '';
+
+  return (
+    <div className="runtime-card">
+      <span className="eyebrow">Embedding</span>
+      <strong>{backend}</strong>
+      <span>{model}</span>
+      {runtime ? <small>{runtime.dimension}d</small> : <small>{status?.message}{progress}</small>}
+      {status?.file && status.state === 'loading' && <small>{status.file}</small>}
+      {status?.state === 'error' && status.error && <small>{status.error}</small>}
+    </div>
+  );
 }
 
 function Detail({ memory, onClose, onEdit, onDelete }: { memory: Memory; onClose(): void; onEdit(): void; onDelete(): void }) {
-  return <article className="detail"><header><div><span className="eyebrow">{memory.memoryType} · importance {memory.importance}</span><h2>{memory.summary}</h2></div><button className="quiet" onClick={onClose}>Close</button></header><p className="content">{memory.content}</p><dl><Meta label="Topic" value={memory.topic}/><Meta label="Status" value={memory.status}/><Meta label="Tags" value={memory.tags.join(', ') || '—'}/><Meta label="People" value={memory.people.join(', ') || '—'}/><Meta label="Confidence" value={memory.confidence}/><Meta label="Source" value={memory.source || '—'}/><Meta label="Source conversation" value={memory.sourceConversation || '—'}/><Meta label="Created" value={formatDate(memory.createdAt)}/><Meta label="Updated" value={formatDate(memory.updatedAt)}/><Meta label="Last access" value={formatDate(memory.lastAccess)}/><Meta label="Access count" value={memory.accessCount}/><Meta label="Version" value={memory.version}/><Meta label="Decay" value={memory.decay}/><Meta label="ID" value={memory.id}/></dl><footer><button className="danger quiet" onClick={onDelete}>Delete</button><button onClick={onEdit}>Edit memory</button></footer></article>;
+
+  return (
+    <article className="detail">
+      <header>
+        <div>
+          <span className="eyebrow">{memory.memoryType} · {memory.tier} · importance {memory.importance}</span>
+          <h2>{memory.summary}</h2>
+        </div>
+        <button className="quiet" onClick={onClose}>Close</button>
+      </header>
+      <p className="content">{memory.content}</p>
+      <dl>
+        <Meta label="Topic" value={memory.topic} />
+        <Meta label="Tier" value={memory.tier} />
+        <Meta label="Status" value={memory.status} />
+        <Meta label="Tags" value={memory.tags.join(', ') || '—'} />
+        <Meta label="People" value={memory.people.join(', ') || '—'} />
+        <Meta label="Confidence" value={memory.confidence} />
+        <Meta label="Source" value={memory.source || '—'} />
+        <Meta label="Source conversation" value={memory.sourceConversation || '—'} />
+        <Meta label="Created" value={formatDate(memory.createdAt)} />
+        <Meta label="Updated" value={formatDate(memory.updatedAt)} />
+        <Meta label="Last access" value={formatDate(memory.lastAccess)} />
+        <Meta label="Access count" value={memory.accessCount} />
+        <Meta label="Version" value={memory.version} />
+        <Meta label="Decay" value={memory.decay} />
+        <Meta label="ID" value={memory.id} />
+      </dl>
+      <footer>
+        <button className="danger quiet" onClick={onDelete}>Delete</button>
+        <button onClick={onEdit}>Edit memory</button>
+      </footer>
+    </article>
+  );
 }
-function Meta({ label, value }: { label: string; value: string | number }) { return <div><dt>{label}</dt><dd>{value}</dd></div>; }
-function formatDate(value: string) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? value : date.toLocaleString(); }
+
+function Meta({ label, value }: { label: string; value: string | number }) {
+  return <div><dt>{label}</dt><dd>{value}</dd></div>;
+}
+
+function formatDate(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? value : date.toLocaleString();
+}

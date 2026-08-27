@@ -1,19 +1,33 @@
 import { escapeSqlString, toMemoryRecord } from './db';
 import { buildCompatibilityClause, type ActiveEmbeddingTuple } from './embedding';
-import type { MemoryFilterInput, MemoryRecord } from './types';
+import { LONG_TERM_IMPORTANCE_THRESHOLD, type MemoryFilterInput, type MemoryRecord } from './types';
 import {
   computeAccessWeight,
   computeRecencyWeight,
   normalizeImportance,
   normalizeMemoryType,
+  normalizeMemoryTier,
   normalizePeople,
   normalizeStatus,
   normalizeTags,
 } from './utils';
 
+function buildTierClause(tiers: string[]): string | undefined {
+  if (tiers.length !== 1) {
+    return undefined;
+  }
+
+  if (tiers[0] === 'working') {
+    return `importance < ${LONG_TERM_IMPORTANCE_THRESHOLD}`;
+  }
+
+  return `importance >= ${LONG_TERM_IMPORTANCE_THRESHOLD}`;
+}
+
 export function buildFilterClause(input: MemoryFilterInput): string | undefined {
   const clauses: string[] = [];
   const memoryTypes = normalizeTags(input.memoryTypes).map((memoryType) => normalizeMemoryType(memoryType));
+  const tiers = [...new Set(normalizeTags(input.tiers).map((tier) => normalizeMemoryTier(tier)))];
   const tags = normalizeTags(input.tags);
   const people = normalizePeople(input.people);
   const statuses = normalizeTags(input.status).map((status) => normalizeStatus(status));
@@ -23,6 +37,10 @@ export function buildFilterClause(input: MemoryFilterInput): string | undefined 
   }
   if (statuses.length > 0) {
     clauses.push(`(${statuses.map((status) => `status = '${escapeSqlString(status)}'`).join(' OR ')})`);
+  }
+  const tierClause = buildTierClause(tiers);
+  if (tierClause) {
+    clauses.push(tierClause);
   }
   if (input.minImportance !== undefined) {
     clauses.push(`importance >= ${normalizeImportance(input.minImportance)}`);

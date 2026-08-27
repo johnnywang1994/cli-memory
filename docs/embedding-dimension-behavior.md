@@ -9,6 +9,12 @@ The default backend is the built-in local Transformers runtime with
 `EMBEDDING_BACKEND=ollama` switches the active backend to the local Ollama
 compatibility path.
 
+In a long-lived daemon process, `transformers` and `ollama` differ in what the
+daemon is actually keeping warm. The local `transformers` backend retains the
+model runtime inside `cli-memory` until the inactivity timeout unloads it. The
+`ollama` backend keeps `cli-memory` warm but delegates model lifetime to the
+external Ollama service.
+
 When the active model emits a different vector dimension than the dimension
 already stored in a LanceDB table, the table is treated as dimension-
 incompatible even if the stored `embeddingModel` and `embeddingVersion` strings

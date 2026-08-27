@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import dotenv from 'dotenv';
 import { Command, CommanderError } from 'commander';
+import { getUsableDaemonMetadata, invokeDaemonTool, readDaemonMetadata, startDaemon, stopDaemon } from './lib/daemon';
 
 // Priority: existing shell vars > cwd .env > ~/.config/cli-memory/.env > package .env
 const envCandidates = [
@@ -27,8 +28,8 @@ import {
   importTopic,
   listMemories,
   listTopics,
-  LONG_TERM_IMPORTANCE_THRESHOLD,
   MEMORY_ROOT,
+  MEMORY_TIER_VALUES,
   MEMORY_TYPE_VALUES,
   migrateTopicSchema,
   mergeMemory,
@@ -52,6 +53,7 @@ import {
   listDocs,
   searchDocs,
 } from './lib/docs';
+import { invokeTool as invokeSharedTool } from './lib/tool-registry';
 
 type MemoryCommandOptions = {
   topic?: string;
@@ -90,6 +92,7 @@ type MemoryCommandOptions = {
   touch?: boolean;
   stdin?: boolean;
   memoryTypes?: string;
+  tiers?: string;
   createdAfter?: string;
   createdBefore?: string;
   updatedAfter?: string;
@@ -97,6 +100,7 @@ type MemoryCommandOptions = {
   replace?: boolean;
   siblings?: number;
   full?: boolean;
+  daemon?: boolean;
 };
 
 const program = new Command();
@@ -161,14 +165,14 @@ topicCommand
   .command('list')
   .description('list topics with memory counts')
   .action(async () => {
-    printJson({ ok: true, topics: await listTopics() });
+    printJson({ ok: true, ...await invokeCliTool('list-topics', {}) });
   });
 
 topicCommand
   .command('delete <topicKey>')
   .description('delete a topic and all memories under it')
   .action(async (topicKey: string) => {
-    printJson({ ok: true, topicKey, deleted: await deleteTopic(topicKey) });
+    printJson({ ok: true, ...await invokeCliTool('delete-topic', { topicKey }) });
   });
 
 program
@@ -197,14 +201,14 @@ withTopicOption(
   .option('--access-count <number>', 'starting access count', parseInteger)
   .option('--decay <number>', 'decay from 0 to 1', parseNumber)
   .option('--version <number>', 'initial version', parseInteger)
-  .option('--allow-low-importance', `allow storing memories below importance ${LONG_TERM_IMPORTANCE_THRESHOLD}`)
+  .option('--allow-low-importance', 'compatibility flag for older low-importance write flows')
   .option('--stdin', 'read content from stdin'),
   'topic scope to store into'
 )
   .action(async (content: string | undefined, options: MemoryCommandOptions) => {
     const finalContent = await resolveContent(content, options.stdin);
-    const topicKey = requireTopicKey(options.topic);
-    const memory = await storeMemory(topicKey, {
+    const result = await invokeCliTool('store-memory', {
+      topicKey: requireTopicKey(options.topic),
       content: finalContent,
       summary: options.summary,
       memoryType: options.memoryType,
@@ -218,8 +222,9 @@ withTopicOption(
       accessCount: options.accessCount,
       decay: options.decay,
       version: options.version,
-    }, { allowLowImportance: options.allowLowImportance });
-    printJson({ ok: true, memory });
+      allowLowImportance: options.allowLowImportance,
+    });
+    printJson({ ok: true, ...result });
   });
 
 withTopicOption(
@@ -235,15 +240,8 @@ withTopicOption(
   'topic scope to extract into'
 )
   .action(async (conversation: string | undefined, options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
     const finalConversation = await resolveContent(conversation, options.stdin);
-    const result = await extractConversationMemories(topicKey, finalConversation, {
-      limit: options.limit,
-      minImportance: options.minImportance,
-      skipSimilar: options.skipSimilar,
-      sourceConversation: options.sourceConversation,
-      source: options.source,
-    });
+    const result = await invokeCliTool('extract-conversation', { topicKey: requireTopicKey(options.topic), conversation: finalConversation, limit: options.limit, minImportance: options.minImportance, skipSimilar: options.skipSimilar, sourceConversation: options.sourceConversation, source: options.source });
     printJson({ ok: true, ...result });
   });
 
@@ -262,27 +260,13 @@ withTopicOption(
     .option('--confidence <number>', 'confidence from 0 to 1', parseNumber)
     .option('--source-conversation <id>', 'source conversation id')
     .option('--source <source>', 'manual source label')
-    .option('--allow-low-importance', `allow storing memories below importance ${LONG_TERM_IMPORTANCE_THRESHOLD}`)
+    .option('--allow-low-importance', 'compatibility flag for older low-importance write flows')
     .option('--stdin', 'read conversation from stdin'),
   'topic scope to capture into'
 )
   .action(async (conversation: string | undefined, options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
     const finalConversation = await resolveContent(conversation, options.stdin);
-    const result = await captureConversationMemories(topicKey, finalConversation, {
-      limit: options.limit,
-      minImportance: options.minImportance,
-      skipSimilar: options.skipSimilar,
-      memoryType: options.memoryType,
-      importance: options.importance,
-      tags: parseCsv(options.tags),
-      people: parseCsv(options.people),
-      status: options.status,
-      confidence: options.confidence,
-      sourceConversation: options.sourceConversation,
-      source: options.source,
-      allowLowImportance: options.allowLowImportance,
-    });
+    const result = await invokeCliTool('capture-conversation', { topicKey: requireTopicKey(options.topic), conversation: finalConversation, limit: options.limit, minImportance: options.minImportance, skipSimilar: options.skipSimilar, memoryType: options.memoryType, importance: options.importance, tags: parseCsv(options.tags), people: parseCsv(options.people), status: options.status, confidence: options.confidence, sourceConversation: options.sourceConversation, source: options.source, allowLowImportance: options.allowLowImportance });
     printJson({ ok: true, ...result });
   });
 
@@ -295,7 +279,7 @@ withTopicOption(
 )
   .action(async (options: MemoryCommandOptions) => {
     const topicKey = requireTopicKey(options.topic);
-    const exported = await exportTopic(topicKey);
+    const exported = await invokeCliTool('export-topic', { topicKey }) as Awaited<ReturnType<typeof exportTopic>>;
     if (options.output) {
       fs.writeFileSync(options.output, `${JSON.stringify(exported, null, 2)}\n`, 'utf-8');
       printJson({ ok: true, topicKey, output: options.output, memoryCount: exported.memoryCount });
@@ -316,15 +300,9 @@ withTopicOption(
   'target topic to import into'
 )
   .action(async (input: string | undefined, options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
     const rawInput = await resolveJsonInput(input, options);
     const payload = parseJsonObject(rawInput, 'import payload');
-    const result = await importTopic(payload, {
-      topicKey,
-      mode: options.mode as 'merge' | 'replace' | undefined,
-      regenerateIds: options.regenerateIds,
-      skipSimilar: options.skipSimilar,
-    });
+    const result = await invokeCliTool('import-topic', { ...payload, topicKey: requireTopicKey(options.topic), mode: options.mode, regenerateIds: options.regenerateIds, skipSimilar: options.skipSimilar });
     printJson({ ok: true, ...result });
   });
 
@@ -335,9 +313,7 @@ withTopicOption(
   'topic scope to repair'
 )
   .action(async (options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await migrateTopicSchema(topicKey);
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('migrate-topic-schema', { topicKey: requireTopicKey(options.topic) }) });
   });
 
 withTopicOption(
@@ -350,13 +326,7 @@ withTopicOption(
   'topic scope to reindex'
 )
   .action(async (options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await reindexTopic(topicKey, {
-      mode: options.mode as 'stale' | 'all' | undefined,
-      limit: options.limit,
-      offset: options.offset,
-    });
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('reindex-topic', { topicKey: requireTopicKey(options.topic), mode: options.mode, limit: options.limit, offset: options.offset }) });
   });
 
 withTopicOption(
@@ -372,16 +342,7 @@ withTopicOption(
   'topic scope to prune'
 )
   .action(async (options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await pruneMemories(topicKey, {
-      maxImportance: options.maxImportance,
-      maxAgeDays: options.maxAgeDays,
-      maxAccessCount: options.maxAccessCount,
-      memoryTypes: parseCsv(options.memoryTypes),
-      excludeMemoryTypes: parseCsv(options.excludeMemoryTypes),
-      dryRun: !options.apply,
-    });
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('prune-memories', { topicKey: requireTopicKey(options.topic), maxImportance: options.maxImportance, maxAgeDays: options.maxAgeDays, maxAccessCount: options.maxAccessCount, memoryTypes: parseCsv(options.memoryTypes), excludeMemoryTypes: parseCsv(options.excludeMemoryTypes), dryRun: !options.apply }) });
   });
 
 program
@@ -392,7 +353,7 @@ program
   .action(async (toolName: string, input: string | undefined, options: MemoryCommandOptions) => {
     const rawInput = await resolveJsonInput(input, options, '{}');
     const payload = parseJsonObject(rawInput, `${toolName} payload`);
-    const result = await callMemoryTool(toolName, payload);
+    const result = await invokeCliTool(toolName, payload);
     printJson({ ok: true, tool: toolName, ...result });
   });
 
@@ -403,6 +364,7 @@ withTopicOption(
   .option('-l, --limit <number>', 'result limit', parseInteger)
   .option('-o, --offset <number>', 'result offset', parseInteger)
   .option('--memory-types <csv>', 'comma-separated memory types')
+  .option('--tiers <csv>', `comma-separated tiers: ${MEMORY_TIER_VALUES.join(', ')}`)
   .option('--tags <csv>', 'comma-separated tags')
   .option('--people <csv>', 'comma-separated people')
   .option('--status <csv>', 'comma-separated statuses')
@@ -415,11 +377,12 @@ withTopicOption(
   'topic scope to list'
 )
   .action(async (options: MemoryCommandOptions & { minImportance?: number }) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await listMemories(topicKey, {
+    printJson({ ok: true, ...await invokeCliTool('list-memories', {
+      topicKey: requireTopicKey(options.topic),
       limit: options.limit,
       offset: options.offset,
       memoryTypes: parseCsv(options.memoryTypes),
+      tiers: parseCsv(options.tiers),
       tags: parseCsv(options.tags),
       people: parseCsv(options.people),
       status: parseCsv(options.status),
@@ -429,8 +392,7 @@ withTopicOption(
       updatedAfter: options.updatedAfter,
       updatedBefore: options.updatedBefore,
       touch: Boolean(options.touch),
-    });
-    printJson({ ok: true, ...result });
+    }) });
   });
 
 withTopicOption(
@@ -440,6 +402,7 @@ withTopicOption(
   .option('-l, --limit <number>', 'result limit', parseInteger)
   .option('--search-mode <mode>', 'search mode: vector, fts, or hybrid')
   .option('--memory-types <csv>', 'comma-separated memory types')
+  .option('--tiers <csv>', `comma-separated tiers: ${MEMORY_TIER_VALUES.join(', ')}`)
   .option('--tags <csv>', 'comma-separated tags')
   .option('--people <csv>', 'comma-separated people')
   .option('--status <csv>', 'comma-separated statuses')
@@ -452,10 +415,12 @@ withTopicOption(
   'topic scope to search'
 )
   .action(async (query: string, options: MemoryCommandOptions & { minImportance?: number }) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await searchMemories(topicKey, query, {
+    printJson({ ok: true, ...await invokeCliTool('search-memories', {
+      topicKey: requireTopicKey(options.topic),
+      query,
       limit: options.limit,
       memoryTypes: parseCsv(options.memoryTypes),
+      tiers: parseCsv(options.tiers),
       tags: parseCsv(options.tags),
       people: parseCsv(options.people),
       status: parseCsv(options.status),
@@ -466,8 +431,7 @@ withTopicOption(
       updatedBefore: options.updatedBefore,
       touch: options.touch !== false,
       mode: options.searchMode,
-    });
-    printJson({ ok: true, ...result });
+    }) });
   });
 
 withTopicOption(
@@ -477,18 +441,12 @@ withTopicOption(
     .option('--anchor-limit <number>', 'anchor result limit', parseInteger)
     .option('--followup-limit <number>', 'follow-up result limit per memory type', parseInteger)
     .option('--min-importance <number>', 'minimum importance', parseNumber)
+    .option('--tiers <csv>', `comma-separated tiers: ${MEMORY_TIER_VALUES.join(', ')}`)
     .option('--no-touch', 'do not update access stats for anchor retrieval'),
   'topic scope to retrieve from'
 )
   .action(async (query: string, options: MemoryCommandOptions & { anchorLimit?: number; followupLimit?: number }) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await retrieveContext(topicKey, query, {
-      anchorLimit: options.anchorLimit,
-      followupLimit: options.followupLimit,
-      minImportance: options.minImportance,
-      touch: options.touch !== false,
-    });
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('retrieve-context', { topicKey: requireTopicKey(options.topic), query, anchorLimit: options.anchorLimit, followupLimit: options.followupLimit, minImportance: options.minImportance, tiers: parseCsv(options.tiers), touch: options.touch !== false }) });
   });
 
 withTopicOption(
@@ -499,9 +457,7 @@ withTopicOption(
   'topic scope to read from'
 )
   .action(async (id: string, options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    const memory = await getMemory(topicKey, id, options.touch !== false);
-    printJson({ ok: true, memory });
+    printJson({ ok: true, ...await invokeCliTool('get-memory', { topicKey: requireTopicKey(options.topic), id, touch: options.touch !== false }) });
   });
 
 withTopicOption(
@@ -524,9 +480,10 @@ withTopicOption(
   'topic scope to update in'
 )
   .action(async (id: string, content: string | undefined, options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
     const nextContent = options.stdin ? await resolveContent(content, true) : content;
-    const memory = await updateMemory(topicKey, id, {
+    printJson({ ok: true, ...await invokeCliTool('update-memory', {
+      topicKey: requireTopicKey(options.topic),
+      id,
       content: nextContent,
       summary: options.summary,
       memoryType: options.memoryType,
@@ -540,8 +497,7 @@ withTopicOption(
       accessCount: options.accessCount,
       decay: options.decay,
       version: options.version,
-    });
-    printJson({ ok: true, memory });
+    }) });
   });
 
 withTopicOption(
@@ -561,8 +517,10 @@ withTopicOption(
   'topic scope to merge in'
 )
   .action(async (targetId: string, sourceId: string, options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    const merged = await mergeMemory(topicKey, targetId, sourceId, {
+    printJson({ ok: true, ...await invokeCliTool('merge-memory', {
+      topicKey: requireTopicKey(options.topic),
+      targetId,
+      sourceId,
       summary: options.summary,
       memoryType: options.memoryType,
       importance: options.importance,
@@ -573,8 +531,7 @@ withTopicOption(
       sourceConversation: options.sourceConversation,
       source: options.source,
       decay: options.decay,
-    });
-    printJson({ ok: true, merged });
+    }) });
   });
 
 withTopicOption(
@@ -588,14 +545,7 @@ withTopicOption(
   'topic scope to consolidate'
 )
   .action(async (options: MemoryCommandOptions & { minSimilarity?: number; maxMerges?: number; apply?: boolean }) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await consolidateMemories(topicKey, {
-      limit: options.limit,
-      minSimilarity: options.minSimilarity,
-      dryRun: !options.apply,
-      maxMerges: options.maxMerges,
-    });
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('consolidate-memories', { topicKey: requireTopicKey(options.topic), limit: options.limit, minSimilarity: options.minSimilarity, dryRun: !options.apply, maxMerges: options.maxMerges }) });
   });
 
 withTopicOption(
@@ -608,9 +558,7 @@ withTopicOption(
   'topic scope to reflect'
 )
   .action(async (options: MemoryCommandOptions & { minImportance?: number; save?: boolean }) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await reflectTopic(topicKey, options.minImportance, Boolean(options.save), options.limit);
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('reflect-topic', { topicKey: requireTopicKey(options.topic), minImportance: options.minImportance, save: Boolean(options.save), limit: options.limit }) });
   });
 
 withTopicOption(
@@ -621,8 +569,7 @@ withTopicOption(
   'topic scope to delete from'
 )
   .action(async (id: string, options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    printJson({ ok: true, id, deleted: await deleteMemory(topicKey, id) });
+    printJson({ ok: true, ...await invokeCliTool('delete-memory', { topicKey: requireTopicKey(options.topic), id }) });
   });
 
 program
@@ -633,8 +580,30 @@ program
   .option('--dev', 'run the API and Vite development server')
   .option('--ui-port <number>', 'Vite development port (default: 5173)', parsePort)
   .option('--api-only', 'serve only the REST API')
-  .action(async (options: { port?: number; host?: string; dev?: boolean; uiPort?: number; apiOnly?: boolean }) => {
+  .option('--daemon', 'start the server in the background')
+  .action(async (options: { port?: number; host?: string; dev?: boolean; uiPort?: number; apiOnly?: boolean; daemon?: boolean }) => {
+    if (options.daemon) {
+      const metadata = await startDaemon(process.argv[1] as string, { port: options.port, host: options.host, dev: options.dev, uiPort: options.uiPort, apiOnly: options.apiOnly });
+      printJson({ ok: true, daemon: true, ...metadata });
+      return;
+    }
     await startServer(options);
+  });
+
+program
+  .command('status')
+  .description('show daemon status')
+  .action(async () => {
+    const metadata = await readDaemonMetadata();
+    const usable = await getUsableDaemonMetadata();
+    printJson({ ok: true, running: Boolean(usable), daemon: metadata, usable: Boolean(usable) });
+  });
+
+program
+  .command('stop')
+  .description('stop the background daemon')
+  .action(async () => {
+    printJson({ ok: true, ...await stopDaemon() });
   });
 
 const docCommand = program.command('doc').description('index and search documents');
@@ -645,9 +614,7 @@ docCommand
   .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
   .option('--replace', 're-index sources even when unchanged')
   .action(async (paths: string[], options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await indexDocs(topicKey, paths, { replace: options.replace });
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('index-docs', { topicKey: requireTopicKey(options.topic), paths, replace: options.replace }) });
   });
 
 docCommand
@@ -659,14 +626,7 @@ docCommand
   .option('--siblings <number>', 'include N sibling chunks on each side of matched chunks', parseInteger)
   .option('--full', 'expand matched sources to their full indexed contents')
   .action(async (query: string, options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    const result = await searchDocs(topicKey, query, {
-      limit: options.limit,
-      source: options.source,
-      siblings: options.siblings,
-      full: options.full,
-    });
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('search-docs', { topicKey: requireTopicKey(options.topic), query, limit: options.limit, source: options.source, siblings: options.siblings, full: options.full }) });
   });
 
 docCommand
@@ -674,22 +634,21 @@ docCommand
   .description('list sources indexed in a doc collection')
   .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
   .action(async (options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    printJson({ ok: true, ...await listDocs(topicKey) });
+    printJson({ ok: true, ...await invokeCliTool('list-docs', { topicKey: requireTopicKey(options.topic) }) });
   });
 
 docCommand
   .command('collections')
   .description('list all doc collections')
   .action(async () => {
-    printJson({ ok: true, collections: await listDocCollections() });
+    printJson({ ok: true, ...await invokeCliTool('list-doc-collections', {}) });
   });
 
 docCommand
   .command('delete <topicKey>')
   .description('delete a doc collection and all its chunks')
   .action(async (topicKey: string) => {
-    printJson({ ok: true, ...await deleteDocs(topicKey) });
+    printJson({ ok: true, ...await invokeCliTool('delete-docs', { topicKey }) });
   });
 
 docCommand
@@ -698,8 +657,7 @@ docCommand
   .requiredOption('-t, --topic <topicKey>', 'doc collection scope')
   .requiredOption('-s, --source <path>', 'source path to delete')
   .action(async (options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
-    printJson({ ok: true, ...await deleteDocSource(topicKey, options.source as string) });
+    printJson({ ok: true, ...await invokeCliTool('delete-doc-source', { topicKey: requireTopicKey(options.topic), source: options.source as string }) });
   });
 
 docCommand
@@ -712,15 +670,8 @@ docCommand
   .option('--replace', 're-index even when content hash matches')
   .option('--stdin', 'read content from stdin')
   .action(async (options: MemoryCommandOptions) => {
-    const topicKey = requireTopicKey(options.topic);
     const content = await resolveContent(undefined, true);
-    const result = await indexDocContent(topicKey, content, {
-      source: options.source,
-      title: options.title,
-      format: options.format as 'text' | 'html',
-      replace: options.replace,
-    });
-    printJson({ ok: true, ...result });
+    printJson({ ok: true, ...await invokeCliTool('index-doc-content', { topicKey: requireTopicKey(options.topic), content, source: options.source, title: options.title, format: options.format as 'text' | 'html', replace: options.replace }) });
   });
 
 program.parseAsync(process.argv).catch((error: unknown) => {
@@ -885,7 +836,7 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
     const topicKey = requireTopicKey(readString(p, 'topicKey', true));
     return listMemories(topicKey, {
       limit: readNumber(p, 'limit'), offset: readNumber(p, 'offset'),
-      memoryTypes: readStringArray(p, 'memoryTypes'), tags: readStringArray(p, 'tags'),
+      memoryTypes: readStringArray(p, 'memoryTypes'), tiers: readStringArray(p, 'tiers'), tags: readStringArray(p, 'tags'),
       people: readStringArray(p, 'people'), status: readStringArray(p, 'status'),
       minImportance: readNumber(p, 'minImportance'), touch: readBoolean(p, 'touch'),
       createdAfter: readString(p, 'createdAfter'), createdBefore: readString(p, 'createdBefore'),
@@ -897,7 +848,7 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
     const topicKey = requireTopicKey(readString(p, 'topicKey', true));
     return searchMemories(topicKey, readString(p, 'query', true) as string, {
       limit: readNumber(p, 'limit'),
-      memoryTypes: readStringArray(p, 'memoryTypes'), tags: readStringArray(p, 'tags'),
+      memoryTypes: readStringArray(p, 'memoryTypes'), tiers: readStringArray(p, 'tiers'), tags: readStringArray(p, 'tags'),
       people: readStringArray(p, 'people'), status: readStringArray(p, 'status'),
       minImportance: readNumber(p, 'minImportance'), touch: readBoolean(p, 'touch'),
       createdAfter: readString(p, 'createdAfter'), createdBefore: readString(p, 'createdBefore'),
@@ -909,7 +860,7 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
     const topicKey = requireTopicKey(readString(p, 'topicKey', true));
     return retrieveContext(topicKey, readString(p, 'query', true) as string, {
       anchorLimit: readNumber(p, 'anchorLimit'), followupLimit: readNumber(p, 'followupLimit'),
-      minImportance: readNumber(p, 'minImportance'), touch: readBoolean(p, 'touch'),
+      minImportance: readNumber(p, 'minImportance'), tiers: readStringArray(p, 'tiers'), touch: readBoolean(p, 'touch'),
     });
   },
   'get-memory': async (p) => ({
@@ -1032,9 +983,15 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
 };
 
 async function callMemoryTool(toolName: string, payload: Record<string, unknown>) {
-  const handler = MEMORY_TOOL_HANDLERS[toolName];
-  if (!handler) throw new Error(`Unknown tool: ${toolName}`);
-  return handler(payload);
+  return invokeSharedTool(toolName, payload) as Promise<Record<string, unknown>>;
+}
+
+async function invokeCliTool(toolName: string, payload: Record<string, unknown>) {
+  const daemon = await getUsableDaemonMetadata();
+  if (daemon) {
+    return invokeDaemonTool(daemon, toolName, payload) as Promise<Record<string, unknown>>;
+  }
+  return callMemoryTool(toolName, payload) as Promise<Record<string, unknown>>;
 }
 
 function readFromStdin() {

@@ -5,6 +5,9 @@
 ```bash
 npm run build
 cli-memory serve                         # http://127.0.0.1:3456
+cli-memory serve --daemon                # background server + metadata for CLI reuse
+cli-memory status
+cli-memory stop
 cli-memory serve --host 0.0.0.0 -p 8080 # remote access; use MEMORY_API_KEY
 cli-memory serve --dev --ui-port 5173   # API plus Vite and /api proxy
 cli-memory serve --api-only             # REST API only
@@ -28,7 +31,7 @@ All responses use one envelope:
 {"success":false,"error":{"code":"NOT_FOUND","message":"Memory not found"}}
 ```
 
-Validation and long-term importance policy failures return 400, authentication
+Validation failures return 400, authentication
 failures return 401, and missing resources/routes return 404. Unknown API paths
 always return JSON; only non-API paths receive the SPA fallback.
 
@@ -37,15 +40,37 @@ with `onnx-community/embeddinggemma-300m-ONNX` as the default model. Legacy
 `OLLAMA_*` configuration or `EMBEDDING_BACKEND=ollama` switches the server to
 the local Ollama compatibility backend.
 
+When a compatible `cli-memory serve` instance is available, tool-backed CLI
+commands prefer that server's `/api/tools/:toolName` route so they can reuse a
+long-lived process instead of paying a cold start on every command.
+`serve --daemon` is simply the background form of the same server. Meanwhile,
+`CLI_MEMORY_DAEMON_URL` can point the CLI at an explicit daemon API base URL.
+
+### Backend differences under daemon mode
+
+- `transformers`: the daemon owns the local model runtime. Reusing the daemon
+  avoids rebuilding the embedding model on every CLI invocation. The inactivity
+  timeout may unload the model after idle time and reload it on demand.
+- `ollama`: the daemon still centralizes CLI routing, status, and Web UI/API
+  access, but the main embedding model lifetime remains owned by the external
+  Ollama service. The daemon therefore reduces per-command Node startup work,
+  but does not provide the same model warmness benefit as the local
+  `transformers` backend.
+
 ## Management API
 
 | Method | Route | Purpose |
 |---|---|---|
+| GET | `/health` | Unauthenticated liveness probe for daemon detection |
+| GET | `/api/status` | Daemon process metadata and config fingerprint |
+| GET | `/api/embedding` | Active embedding backend, model, version, and dimension |
+| GET | `/api/embedding/status` | Embedding runtime loading/ready/error state |
+| POST | `/api/tools/:toolName` | Invoke a tool-backed CLI operation by name |
 | GET | `/api/topics` | Topics with counts and update timestamps |
 | DELETE | `/api/topics/:topic?confirm=:topic` | Delete topic; confirmation must exactly match |
-| GET | `/api/topics/:topic/memories?limit=50&offset=0` | Paginated memories (see time filters below) |
+| GET | `/api/topics/:topic/memories?limit=50&offset=0&tiers=working,long-term` | Paginated memories (see time filters below) |
 | POST | `/api/topics/:topic/memories` | Create memory |
-| POST | `/api/topics/:topic/search` | Scoped search (`query`, optional `limit`, see time filters below) |
+| POST | `/api/topics/:topic/search` | Scoped search (`query`, optional `limit`, optional `tiers`, see time filters below) |
 | GET | `/api/topics/:topic/memories/:id` | Complete memory detail |
 | PATCH | `/api/topics/:topic/memories/:id` | Partial metadata/content update |
 | DELETE | `/api/topics/:topic/memories/:id` | Delete memory |
@@ -53,14 +78,15 @@ the local Ollama compatibility backend.
 Create and update fields are `content`, `summary`, `memoryType`, `importance`,
 `tags`, `people`, `status`, `confidence`, `source`, and `sourceConversation`.
 Create defaults are Fact, importance 8, confidence 0.8, and active status.
-Long-term creates require importance 7 or greater. API automation may explicitly
-send `allowLowImportance: true`; omission or `false` never bypasses the policy.
+Responses also include a derived `tier`: importance `0-6` is `working`, while
+`7-10` is `long-term`. `allowLowImportance` remains accepted for older callers,
+but lower-importance writes are now stored instead of rejected.
 
 Detail/list records include `id`, `topic`, `topicKey`, `content`, `summary`,
-`memoryType`, `importance`, `tags`, `people`, `status`, `confidence`, `source`,
-`sourceConversation`, `createdAt`, `updatedAt`, `lastAccess`, `accessCount`,
-`version`, `decay`, `embeddingModel`, and `embeddingVersion`. Legacy `text`
-and `metadata` fields are also present.
+`memoryType`, `importance`, `tier`, `tags`, `people`, `status`, `confidence`,
+`source`, `sourceConversation`, `createdAt`, `updatedAt`, `lastAccess`,
+`accessCount`, `version`, `decay`, `embeddingModel`, and `embeddingVersion`.
+Legacy `text` and `metadata` fields are also present.
 
 List and search responses may also include `vectorCompatibility` and
 `reindexHint` when the topic still has legacy rows, rows embedded with a
@@ -85,13 +111,25 @@ to narrow results by creation or update time:
 | `updatedBefore` | string | Return memories updated at or before this ISO timestamp |
 
 GET endpoints use query string parameters; POST endpoints use the same names in
-the JSON body. Combine multiple parameters to define a time window:
+the JSON body. Combine multiple parameters to define a time window.
+
+Both endpoints also accept optional tier filters:
+
+| Endpoint | Parameter | Format |
+|---|---|---|
+| `GET /api/topics/:topic/memories` | `tiers` | Comma-separated string such as `working,long-term` |
+| `POST /api/topics/:topic/search` | `tiers` | JSON string array such as `['working']` |
 
 ```bash
 GET /api/topics/health/memories?createdAfter=2026-01-01T00:00:00Z&createdBefore=2026-06-30T23:59:59Z
 
 POST /api/topics/health/search
 {"query":"diet","createdAfter":"2026-06-01T00:00:00Z","updatedBefore":"2026-07-01T00:00:00Z"}
+
+GET /api/topics/health/memories?tiers=working
+
+POST /api/topics/health/search
+{"query":"diet","tiers":["long-term"]}
 ```
 
 ## Docs API

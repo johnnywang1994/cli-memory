@@ -10,6 +10,7 @@ export type Memory = {
   summary: string;
   memoryType: string;
   importance: number;
+  tier: 'working' | 'long-term';
   tags: string[];
   people: string[];
   status: string;
@@ -49,6 +50,8 @@ export type MemorySearchResult = {
   vectorCompatibility?: VectorCompatibility;
   reindexHint?: string;
 };
+
+export type MemoryTierFilter = 'working' | 'long-term' | 'all';
 
 export type TopicMigrationResult = { topicKey: string; migrated: boolean; reason: string };
 export type TopicReindexResult = {
@@ -138,12 +141,20 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 const topicUrl = (topic: string) => `/api/topics/${encodeURIComponent(topic)}`;
+
+function appendTierQuery(url: string, tier: MemoryTierFilter): string {
+  if (tier === 'all') {
+    return url;
+  }
+  return `${url}&tiers=${encodeURIComponent(tier)}`;
+}
+
 export const api = {
   embedding: () => request<EmbeddingRuntime>('/api/embedding'),
   embeddingStatus: () => request<EmbeddingStatus>('/api/embedding/status'),
   topics: () => request<Topic[]>('/api/topics'),
-  list: (topic: string, offset = 0, signal?: AbortSignal) => request<MemoryListResult>(`${topicUrl(topic)}/memories?limit=50&offset=${offset}`, { signal }),
-  search: (topic: string, query: string, signal?: AbortSignal) => request<MemorySearchResult>(`${topicUrl(topic)}/search`, { method: 'POST', body: JSON.stringify({ query, limit: 20 }), signal }),
+  list: (topic: string, offset = 0, tier: MemoryTierFilter = 'all', signal?: AbortSignal) => request<MemoryListResult>(appendTierQuery(`${topicUrl(topic)}/memories?limit=50&offset=${offset}`, tier), { signal }),
+  search: (topic: string, query: string, tier: MemoryTierFilter = 'all', signal?: AbortSignal) => request<MemorySearchResult>(`${topicUrl(topic)}/search`, { method: 'POST', body: JSON.stringify({ query, limit: 20, ...(tier === 'all' ? {} : { tiers: [tier] }) }), signal }),
   get: (topic: string, id: string) => request<Memory>(`${topicUrl(topic)}/memories/${encodeURIComponent(id)}`),
   create: (topic: string, input: MemoryInput) => request<Memory>(`${topicUrl(topic)}/memories`, { method: 'POST', body: JSON.stringify(input) }),
   update: (topic: string, id: string, input: MemoryInput) => request<Memory>(`${topicUrl(topic)}/memories/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) }),

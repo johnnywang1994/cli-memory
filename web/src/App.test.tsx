@@ -8,7 +8,7 @@ const renderApp = (initialPath = '/') => render(<MemoryRouter initialEntries={[i
 
 const memory = (topic: string): Memory => ({
   id: topic, topic, topicKey: topic, content: `${topic} content`, summary: `${topic} memory`,
-  memoryType: 'Fact', importance: 8, tags: [], people: [], status: 'active', confidence: 0.8,
+  memoryType: 'Fact', importance: 8, tier: 'long-term', tags: [], people: [], status: 'active', confidence: 0.8,
   source: null, sourceConversation: null, createdAt: '', updatedAt: '', lastAccess: '', accessCount: 0, version: 1, decay: 0.01,
 });
 const response = (data: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify({ success: status < 400, data }), { status, headers: { 'content-type': 'application/json' } }));
@@ -90,7 +90,59 @@ test('shows a reindex button when list results include vector compatibility meta
   expect(screen.getByText('onnx-community/embeddinggemma-300m-ONNX')).toBeVisible();
   expect(screen.getByRole('status')).toHaveTextContent('Vector compatibility: 0 compatible, 1 incompatible, 1 legacy.');
   fireEvent.click(button);
-  await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/topics/alpha/reindex', expect.objectContaining({ method: 'POST' })));
+  await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/topics/alpha/reindex', expect.objectContaining({ method: 'POST' }))); 
+});
+
+test('tier filter is forwarded to list and search requests', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const url = String(input);
+    if (url === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (url === '/api/embedding') return response(embedding);
+    if (url === '/api/embedding/status') return response(embeddingStatus);
+    if (url.includes('/alpha/search')) {
+      expect(init?.method).toBe('POST');
+      expect(init?.body).toBe(JSON.stringify({ query: 'alpha', limit: 20, tiers: ['working'] }));
+      return response({ memories: [memory('alpha')], total: 1 });
+    }
+    if (url.includes('/alpha/memories')) {
+      expect(url).toContain('tiers=working');
+      return response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  renderApp();
+  fireEvent.change(await screen.findByLabelText('Filter by tier'), { target: { value: 'working' } });
+  fireEvent.change(screen.getByLabelText('Search this topic'), { target: { value: 'alpha' } });
+  fireEvent.submit(screen.getByRole('button', { name: 'Search' }).closest('form')!);
+  await screen.findByText('alpha memory');
+});
+
+test('changing tier preserves the current query and reruns search', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const url = String(input);
+    if (url === '/api/topics') return response([{ topicKey: 'alpha', memoryCount: 1, updatedAt: null, lastMemoryAt: null }]);
+    if (url === '/api/embedding') return response(embedding);
+    if (url === '/api/embedding/status') return response(embeddingStatus);
+    if (url.includes('/alpha/search')) {
+      const body = JSON.parse(String(init?.body));
+      expect(body.query).toBe('alpha');
+      return response({ memories: [memory('alpha')], total: 1 });
+    }
+    if (url.includes('/alpha/memories')) {
+      return response({ memories: [memory('alpha')], total: 1, limit: 50, offset: 0 });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  renderApp();
+  const searchInput = await screen.findByLabelText('Search this topic');
+  fireEvent.change(searchInput, { target: { value: 'alpha' } });
+  fireEvent.submit(screen.getByRole('button', { name: 'Search' }).closest('form')!);
+  await screen.findByText('alpha memory');
+
+  fireEvent.change(screen.getByLabelText('Filter by tier'), { target: { value: 'working' } });
+
+  expect(screen.getByLabelText('Search this topic')).toHaveValue('alpha');
+  await screen.findByText('alpha memory');
 });
 
 test('reindex button keeps batching until stale vectors are exhausted', async () => {

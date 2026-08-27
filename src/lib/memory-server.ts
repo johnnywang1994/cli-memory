@@ -2,11 +2,13 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import express from 'express';
+import { clearDaemonMetadata, getRuntimeConfigFingerprint, writeDaemonMetadata } from './daemon';
 import { getEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from './memory-backend/embedding-status';
 import { MEMORY_TYPE_VALUES, type MemoryRecord } from './memory-backend/types';
 import { getActiveEmbeddingRuntime, type ActiveEmbeddingRuntime } from './memory-backend/embedding';
 import * as memoryService from './memory';
 import * as docsService from './docs';
+import { invokeTool } from './tool-registry';
 
 export type MemoryService = Pick<typeof memoryService,
   'listTopics' | 'storeMemory' | 'listMemories' | 'searchMemories' |
@@ -53,6 +55,7 @@ export function toMemoryDto(m: MemoryRecord) {
     summary: m.summary,
     memoryType: m.memoryType,
     importance: m.importance,
+    tier: m.tier,
     tags: m.tags,
     people: m.people,
     status: m.status,
@@ -71,6 +74,7 @@ export function toMemoryDto(m: MemoryRecord) {
       summary: m.summary,
       memoryType: m.memoryType,
       importance: m.importance,
+      tier: m.tier,
       tags: m.tags,
       people: m.people,
       status: m.status,
@@ -138,6 +142,19 @@ function validateStringArray(value: unknown, name: string) {
   return value as string[];
 }
 
+function readCsvQuery(value: unknown): string[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (Array.isArray(value)) {
+    return value.flatMap((item) => String(item).split(',')).map((item) => item.trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    return value.split(',').map((item) => item.trim()).filter(Boolean);
+  }
+  invalid('query parameter must be a comma-separated string');
+}
+
 function validateBoolean(value: unknown, name: string) {
   if (value === undefined) return undefined;
   if (typeof value !== 'boolean') invalid(`${name} must be a boolean`);
@@ -191,6 +208,7 @@ export function createServer(options: ServerOptions = {}) {
   const embeddingStatus = options.embeddingStatus ?? getEmbeddingRuntimeStatus;
   const app = express();
   app.use(express.json());
+  app.get('/health', (_req, res) => res.json({ ok: true }));
   app.use('/api/', authMiddleware);
 
   // Management API used by the console.
@@ -202,6 +220,12 @@ export function createServer(options: ServerOptions = {}) {
   }));
   app.get('/api/embedding/status', asyncRoute(async (_req, res) => {
     res.json(ok(embeddingStatus()));
+  }));
+  app.get('/api/status', asyncRoute(async (_req, res) => {
+    res.json(ok({ configFingerprint: getRuntimeConfigFingerprint(), pid: process.pid }));
+  }));
+  app.post('/api/tools/:toolName', asyncRoute(async (req, res) => {
+    res.json(ok(await invokeTool(req.params.toolName, req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body as Record<string, unknown> : {})));
   }));
   app.delete('/api/topics/:topic', asyncRoute(async (req, res) => {
     if (req.query.confirm !== req.params.topic) {
@@ -215,6 +239,7 @@ export function createServer(options: ServerOptions = {}) {
     const page = readPageQuery(req);
     const result = await service.listMemories(req.params.topic, {
       ...page, touch: false,
+      tiers: readCsvQuery(req.query.tiers),
       createdAfter: req.query.createdAfter as string | undefined,
       createdBefore: req.query.createdBefore as string | undefined,
       updatedAfter: req.query.updatedAfter as string | undefined,
@@ -235,6 +260,7 @@ export function createServer(options: ServerOptions = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be an integer from 1 to 100');
     const result = await service.searchMemories(req.params.topic, query, {
       limit, touch: false,
+      tiers: validateStringArray(req.body?.tiers, 'tiers'),
       createdAfter: req.body?.createdAfter,
       createdBefore: req.body?.createdBefore,
       updatedAfter: req.body?.updatedAfter,
@@ -483,6 +509,13 @@ export async function startServer(options: number | ServeOptions = {}) {
 
   const auth = process.env.MEMORY_API_KEY ? 'enabled' : 'disabled';
   const mode = serveOptions.dev ? 'development' : serveOptions.apiOnly ? 'api-only' : 'production';
+  await writeDaemonMetadata({
+    pid: process.pid,
+    apiUrl: formatHttpUrl(host, port, '/api'),
+    uiUrl: serveOptions.apiOnly ? null : formatHttpUrl(host, serveOptions.dev ? uiPort : port),
+    configFingerprint: getRuntimeConfigFingerprint(),
+    startedAt: new Date().toISOString(),
+  });
   console.error(`cli-memory ${mode} (auth ${auth})`);
   console.error(`API: ${formatHttpUrl(host, port, '/api')}`);
   if (!serveOptions.apiOnly) console.error(`UI: ${formatHttpUrl(host, serveOptions.dev ? uiPort : port)}`);
@@ -493,6 +526,7 @@ export async function startServer(options: number | ServeOptions = {}) {
     closing = true;
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
+    await clearDaemonMetadata(process.pid);
     await Promise.all([closeHttp(apiServer), vite?.close()]);
   };
   const onSignal = () => { void close(); };

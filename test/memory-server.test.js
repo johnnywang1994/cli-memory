@@ -1,13 +1,17 @@
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { createServer, formatHttpUrl, validateServeOptions } = require('../bin/lib/memory-server');
 
+const repoRoot = path.join(__dirname, '..');
+
 const record = {
   id: 'm1', topicKey: 'project', content: 'Ship the console', summary: 'Ship console',
-  memoryType: 'Task', importance: 8, tags: ['mvp'], people: [], status: 'active', confidence: 0.8,
+  memoryType: 'Task', importance: 8, tier: 'long-term', tags: ['mvp'], people: [], status: 'active', confidence: 0.8,
   source: 'test', sourceConversation: null, createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-02T00:00:00.000Z', lastAccess: '2026-01-02T00:00:00.000Z',
   accessCount: 2, version: 3, decay: 0.01,
@@ -109,7 +113,7 @@ test('management detail returns the complete DTO and API misses stay JSON', asyn
   const detail = await fetch(`${base}/api/topics/project/memories/m1`);
   assert.equal(detail.status, 200);
   const body = await detail.json();
-  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tags', 'people', 'status', 'confidence', 'source', 'sourceConversation', 'createdAt', 'updatedAt', 'lastAccess', 'accessCount', 'version', 'decay', 'embeddingModel', 'embeddingVersion']) {
+  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tier', 'tags', 'people', 'status', 'confidence', 'source', 'sourceConversation', 'createdAt', 'updatedAt', 'lastAccess', 'accessCount', 'version', 'decay', 'embeddingModel', 'embeddingVersion']) {
     assert.ok(Object.hasOwn(body.data, field), field);
   }
   assert.ok(!Object.hasOwn(body.data, 'embeddingProfile'));
@@ -159,6 +163,38 @@ test('list responses preserve vector compatibility metadata', async (t) => {
     legacyCount: 3,
   });
   assert.equal(body.data.reindexHint, 'Run: cli-memory reindex --topic project --mode stale');
+});
+
+test('list and search endpoints forward tier filters', async (t) => {
+  const calls = [];
+  const base = await withServer(t, {
+    service: service({
+      listMemories: async (_topic, filter) => {
+        calls.push({ kind: 'list', filter });
+        return { topicKey: 'project', total: 1, limit: 50, offset: 0, memories: [record] };
+      },
+      searchMemories: async (_topic, _query, filter) => {
+        calls.push({ kind: 'search', filter });
+        return { topicKey: 'project', query: 'ship', mode: 'hybrid', total: 1, memories: [record] };
+      },
+    }),
+    apiOnly: true,
+  });
+
+  const list = await fetch(`${base}/api/topics/project/memories?tiers=working`);
+  assert.equal(list.status, 200);
+
+  const search = await fetch(`${base}/api/topics/project/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ query: 'ship', tiers: ['long-term'] }),
+  });
+  assert.equal(search.status, 200);
+
+  assert.deepEqual(calls, [
+    { kind: 'list', filter: { limit: 50, offset: 0, touch: false, tiers: ['working'], createdAfter: undefined, createdBefore: undefined, updatedAfter: undefined, updatedBefore: undefined } },
+    { kind: 'search', filter: { limit: 20, touch: false, tiers: ['long-term'], createdAfter: undefined, createdBefore: undefined, updatedAfter: undefined, updatedBefore: undefined } },
+  ]);
 });
 
 test('maintenance endpoints expose migrate-schema and reindex actions', async (t) => {
@@ -350,4 +386,62 @@ test('serve options reject conflicts and invalid ports before startup', () => {
 test('HTTP URL formatting brackets IPv6 without changing ordinary hosts', () => {
   assert.equal(formatHttpUrl('::1', 3456, '/api'), 'http://[::1]:3456/api');
   assert.equal(formatHttpUrl('127.0.0.1', 3456), 'http://127.0.0.1:3456');
+});
+
+test('daemon helper resolves an explicit daemon URL when the health endpoint is reachable', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-home-'));
+  const originalHome = process.env.HOME;
+  const env = {
+    ...process.env,
+    HOME: home,
+    MEMORY_LANCEDB_URI: fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-cli-daemon-')),
+      MEMORY_DOCS_LANCEDB_URI: fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-cli-daemon-docs-')),
+      EMBEDDING_BACKEND: 'transformers',
+      EMBEDDING_MODEL: 'onnx-community/embeddinggemma-300m-ONNX',
+      EMBEDDING_CACHE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-cli-daemon-cache-')),
+      EMBEDDING_INACTIVITY_TIMEOUT_MS: '300000',
+      CLI_MEMORY_DAEMON_URL: '',
+  };
+  process.env.HOME = home;
+  process.env.MEMORY_LANCEDB_URI = env.MEMORY_LANCEDB_URI;
+  process.env.MEMORY_DOCS_LANCEDB_URI = env.MEMORY_DOCS_LANCEDB_URI;
+  process.env.EMBEDDING_BACKEND = env.EMBEDDING_BACKEND;
+  process.env.EMBEDDING_MODEL = env.EMBEDDING_MODEL;
+  process.env.EMBEDDING_CACHE_DIR = env.EMBEDDING_CACHE_DIR;
+  process.env.EMBEDDING_INACTIVITY_TIMEOUT_MS = env.EMBEDDING_INACTIVITY_TIMEOUT_MS;
+  try {
+    const daemonServer = http.createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/tools/list-topics') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ success: true, data: { topics: [{ topicKey: 'project', memoryCount: 1, updatedAt: record.updatedAt, lastMemoryAt: record.updatedAt }] } }));
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: false, error: { message: 'not found' } }));
+    });
+    await new Promise((resolve, reject) => { daemonServer.listen(0, '127.0.0.1', resolve); daemonServer.once('error', reject); });
+    t.after(() => new Promise((resolve) => daemonServer.close(resolve)));
+    const port = daemonServer.address().port;
+    const { writeDaemonMetadata, getRuntimeConfigFingerprint, clearDaemonMetadata } = require('../bin/lib/daemon');
+    t.after(() => clearDaemonMetadata());
+
+    await writeDaemonMetadata({
+      pid: process.pid,
+      apiUrl: `http://127.0.0.1:${port}/api`,
+      uiUrl: null,
+      configFingerprint: getRuntimeConfigFingerprint(),
+      startedAt: '2026-01-01T00:00:00.000Z',
+    });
+    process.env.CLI_MEMORY_DAEMON_URL = `http://127.0.0.1:${port}/api`;
+    const daemon = await require('../bin/lib/daemon').getUsableDaemonMetadata();
+    assert.equal(daemon?.apiUrl, `http://127.0.0.1:${port}/api`);
+  } finally {
+    delete process.env.CLI_MEMORY_DAEMON_URL;
+    process.env.HOME = originalHome;
+  }
 });

@@ -1,4 +1,4 @@
-import { MEMORY_TYPE_VALUES } from './types';
+import { LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, type MemoryTier } from './types';
 
 export const DEFAULT_IMPORTANCE = 8;
 export const DEFAULT_CONFIDENCE = 0.8;
@@ -26,6 +26,15 @@ export function normalizeMemoryType(value: string | undefined): string {
   return match;
 }
 
+export function normalizeMemoryTier(value: string | undefined): MemoryTier {
+  const normalized = (value ?? 'long-term').trim().toLowerCase().replace(/[\s_]+/g, '-');
+  const match = MEMORY_TIER_VALUES.find((candidate) => candidate === normalized);
+  if (!match) {
+    throw new Error(`tier must be one of: ${MEMORY_TIER_VALUES.join(', ')}`);
+  }
+  return match;
+}
+
 export function normalizeStatus(value: string | undefined): string {
   return (value ?? DEFAULT_STATUS).trim().toLowerCase() || DEFAULT_STATUS;
 }
@@ -39,6 +48,10 @@ export function clampNumber(value: number, min: number, max: number): number {
 
 export function normalizeImportance(value: number | undefined): number {
   return clampNumber(value ?? DEFAULT_IMPORTANCE, 0, 10);
+}
+
+export function getMemoryTierForImportance(importance: number): MemoryTier {
+  return normalizeImportance(importance) >= LONG_TERM_IMPORTANCE_THRESHOLD ? 'long-term' : 'working';
 }
 
 export function normalizeConfidence(value: number | undefined): number {

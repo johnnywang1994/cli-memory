@@ -18,8 +18,8 @@ import { mergeMemoryRecords, scorePair } from './memory-backend/merge';
 import { buildReflectionCandidate } from './memory-backend/reflection';
 import { buildMemoryEmbeddingPayload, buildMemoryRow, buildMemoryUpdateValues, prepareMemoryFields } from './memory-backend/row';
 import { buildFilterClause, buildVectorCompatibilityFilter, combineFilterClauses, rerankSearchResults } from './memory-backend/search';
-import { MEMORY_TYPE_VALUES, type MemoryRecord } from './memory-backend/types';
-export { MEMORY_TYPE_VALUES };
+import { LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, type MemoryRecord } from './memory-backend/types';
+export { LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES };
 import { normalizeImportance, requireTrimmed } from './memory-backend/utils';
 import { extractConversationCandidates } from './memory-extraction';
 
@@ -47,6 +47,7 @@ export type MemoryUpdateInput = Partial<MemoryInput>;
 
 export type MemoryFilter = {
   memoryTypes?: string[];
+  tiers?: string[];
   tags?: string[];
   people?: string[];
   status?: string[];
@@ -164,18 +165,14 @@ export type RetrieveContextInput = {
   anchorLimit?: number;
   followupLimit?: number;
   minImportance?: number;
+  tiers?: string[];
   touch?: boolean;
 };
 
-export const LONG_TERM_IMPORTANCE_THRESHOLD = 7;
 export const EXPORT_FORMAT_VERSION = 2;
 const LEGACY_VECTOR_PROVENANCE_CLAUSE = "(embeddingModel IS NULL OR embeddingModel = '' OR embeddingVersion IS NULL OR embeddingVersion = '')";
 
 export const MEMORY_ROOT = DB_URI;
-
-function shouldPersistLongTermMemory(importance: number, allowLowImportance = false) {
-  return allowLowImportance || importance >= LONG_TERM_IMPORTANCE_THRESHOLD;
-}
 
 export function requireTopicKey(topicKey?: string | null) {
   const normalizedTopicKey = topicKey?.trim();
@@ -306,9 +303,6 @@ export async function listTopics() {
 export async function storeMemory(topicKey: string, input: MemoryInput, options: StoreMemoryOptions = {}) {
   const normalizedTopicKey = requireTopicKey(topicKey);
   const importance = normalizeImportance(input.importance);
-  if (!shouldPersistLongTermMemory(importance, options.allowLowImportance)) {
-    throw new Error(`importance must be >= ${LONG_TERM_IMPORTANCE_THRESHOLD} for long-term memory writes unless explicitly overridden`);
-  }
 
   const fields = prepareMemoryFields({
     ...input,
@@ -878,14 +872,35 @@ export async function pruneMemories(topicKey: string, input: PruneMemoriesInput 
   return { topicKey: normalizedTopicKey, dryRun: false, candidateCount: candidates.length, candidates, prunedCount: candidates.length };
 }
 
+async function searchMemoriesWithTierPreference(topicKey: string, query: string, filter: MemoryFilter, limit: number): Promise<MemoryRecord[]> {
+  const requestedTiers = filter.tiers?.filter(Boolean);
+  if (requestedTiers && requestedTiers.length > 0) {
+    return (await searchMemories(topicKey, query, { ...filter, tiers: requestedTiers, limit })).memories;
+  }
+
+  const longTerm = (await searchMemories(topicKey, query, { ...filter, tiers: ['long-term'], limit })).memories;
+  if (longTerm.length >= limit) {
+    return longTerm;
+  }
+
+  const working = (await searchMemories(topicKey, query, { ...filter, tiers: ['working'], limit: limit - longTerm.length })).memories;
+  return dedupeMemoriesById([...longTerm, ...working]).slice(0, limit);
+}
+
+function dedupeMemoriesById(memories: MemoryRecord[]): MemoryRecord[] {
+  return memories.filter((memory, index, array) => array.findIndex((item) => item.id === memory.id) === index);
+}
+
 export async function retrieveContext(topicKey: string, query: string, input: RetrieveContextInput = {}) {
   const normalizedTopicKey = requireTopicKey(topicKey);
-  const anchors = (await searchMemories(normalizedTopicKey, query, {
-    limit: input.anchorLimit ?? 3,
+  const anchorLimit = input.anchorLimit ?? 3;
+  const followupLimit = input.followupLimit ?? 3;
+  const anchors = await searchMemoriesWithTierPreference(normalizedTopicKey, query, {
     minImportance: input.minImportance,
+    tiers: input.tiers,
     touch: input.touch ?? true,
     mode: 'hybrid',
-  })).memories;
+  }, anchorLimit);
 
   const anchorTags = [...new Set(anchors.flatMap((memory) => memory.tags))].slice(0, 6);
   const anchorPeople = [...new Set(anchors.flatMap((memory) => memory.people))].slice(0, 6);
@@ -893,22 +908,20 @@ export async function retrieveContext(topicKey: string, query: string, input: Re
   const followups: Array<{ memoryType: string; result: MemoryRecord[] }> = [];
 
   for (const memoryType of followupTypes) {
-    const result = (await searchMemories(normalizedTopicKey, query, {
-      limit: input.followupLimit ?? 3,
+    const result = await searchMemoriesWithTierPreference(normalizedTopicKey, query, {
       minImportance: input.minImportance,
+      tiers: input.tiers,
       touch: false,
       mode: 'hybrid',
       memoryTypes: [memoryType],
       tags: anchorTags.length > 0 ? anchorTags : undefined,
       people: anchorPeople.length > 0 ? anchorPeople : undefined,
-    })).memories;
+    }, followupLimit);
     if (result.length > 0) {
       followups.push({ memoryType, result });
     }
   }
 
-  const memories = [...anchors, ...followups.flatMap((item) => item.result)].filter(
-    (memory, index, array) => array.findIndex((item) => item.id === memory.id) === index,
-  );
+  const memories = dedupeMemoriesById([...anchors, ...followups.flatMap((item) => item.result)]);
   return { topicKey: normalizedTopicKey, query, anchors, anchorTags, anchorPeople, followups, memories };
 }

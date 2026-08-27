@@ -75,7 +75,7 @@ cli-memory serve
 UI. Run `cli-memory serve --help` for host and port options. Set
 `MEMORY_API_KEY` before binding to a non-loopback interface.
 
-All commands emit JSON except the long-running server. Every memory read or write requires an explicit topic. Long-term writes require importance 7 or higher unless explicitly overridden.
+All commands emit JSON except the long-running server. Every memory read or write requires an explicit topic. Memories with importance `0-6` are stored as `working` tier, while `7-10` becomes `long-term` tier.
 
 ### Install the agent skill
 
@@ -109,12 +109,14 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - `skill install <opencode|claude|codex|copilot> [--force]`
 - `topic list`
 - `topic delete <topicKey>`
-- `serve [-p, --port <port=3456>] [--host <host>] [--dev] [--ui-port <port=5173>] [--api-only]`
+- `serve [-p, --port <port=3456>] [--host <host>] [--dev] [--ui-port <port=5173>] [--api-only] [--daemon]`
+- `status`
+- `stop`
 - `tools [toolName]`
 - `call <toolName> [json]`
-- `list --topic <topicKey> [--limit N] [--offset N] [--memory-types <csv>] [--tags <csv>] [--people <csv>] [--status <csv>] [--min-importance N] [--created-after <iso>] [--created-before <iso>] [--updated-after <iso>] [--updated-before <iso>] [--touch]`
-- `search <query> --topic <topicKey> [--search-mode hybrid|vector|fts] [--limit N] [--memory-types <csv>] [--tags <csv>] [--people <csv>] [--status <csv>] [--min-importance N] [--created-after <iso>] [--created-before <iso>] [--updated-after <iso>] [--updated-before <iso>] [--no-touch]`
-- `retrieve-context <query> --topic <topicKey> [--anchor-limit N] [--followup-limit N] [--min-importance N] [--no-touch]`
+- `list --topic <topicKey> [--limit N] [--offset N] [--memory-types <csv>] [--tiers <csv>] [--tags <csv>] [--people <csv>] [--status <csv>] [--min-importance N] [--created-after <iso>] [--created-before <iso>] [--updated-after <iso>] [--updated-before <iso>] [--touch]`
+- `search <query> --topic <topicKey> [--search-mode hybrid|vector|fts] [--limit N] [--memory-types <csv>] [--tiers <csv>] [--tags <csv>] [--people <csv>] [--status <csv>] [--min-importance N] [--created-after <iso>] [--created-before <iso>] [--updated-after <iso>] [--updated-before <iso>] [--no-touch]`
+- `retrieve-context <query> --topic <topicKey> [--anchor-limit N] [--followup-limit N] [--min-importance N] [--tiers <csv>] [--no-touch]`
 - `get <id> --topic <topicKey>`
 - `store [content] --topic <topicKey> [--memory-type <type>] [--importance N] [--tags <csv>] [--people <csv>] [--stdin]`
 - `update <id> [content] --topic <topicKey> [--stdin]`
@@ -140,7 +142,9 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 
 - Every command outputs JSON except the long-running REST server.
 - Every memory read or write requires an explicit topic, so concurrent agents do not share implicit state.
-- Long-term writes require `importance >= 7`; use `--allow-low-importance` only for intentional exceptions.
+- Importance now maps to logical memory tiers: `0-6` is `working`, `7-10` is `long-term`.
+- `list` and `search` accept `--tiers working` or `--tiers long-term` to narrow results.
+- `retrieve-context` prefers `long-term` memories by default and only supplements from `working` when it needs more context. Pass `--tiers` to force a specific tier set.
 - `extract` previews neutral sentence-level candidates. `capture` requires an explicit memory type and importance before writing them.
 - `export` and `import` support backup, restore, and topic migration.
 - `migrate-schema` checks a topic against the latest required schema and applies any needed table repair or additive field migration.
@@ -152,6 +156,7 @@ cli-memory call retrieve-context '{"topicKey":"health","query":"user health pref
 - `doc` commands index local files (txt/md/html/csv/docx), directories, and HTTP(S) URLs into topic-scoped LanceDB collections stored separately from memories. `doc search` preserves the top matched chunks and also assembles them by `source`, ordered by `chunkIndex`, with `--siblings` context on each side by default. Use `--full` when an agent needs the complete indexed contents of every matched source. URLs use direct fetch first and only use an installed Chromium-family browser for empty SPA shells (`CLI_MEMORY_BROWSER_PATH` can select it); no browser is downloaded. For dynamic content (SPAs, Cloudflare challenges, authenticated pages) that a browser still cannot render, use `doc index-content` (`index-doc-content`) to store raw text/HTML extracted via MCP Chrome. Unchanged extracted content is skipped via content hash unless `--replace` is passed. Legacy `.doc`/`.xlsx` files are skipped with conversion hints. When a doc collection vector dimension differs from the active model output, search continues through FTS candidates and full-collection indexing rebuilds the table under the active dimension. Machine-call equivalents: `index-docs`, `index-doc-content`, `search-docs`, `list-docs`, `delete-docs`.
 - `tools` and `call` provide discovery and JSON invocation for agent automation.
 - `store`, `update`, `extract`, `capture`, `call`, and `import` support pipe-based workflows through `--stdin` where applicable.
+- When a compatible `serve` process is available, tool-backed CLI commands reuse that long-lived process instead of creating a fresh local embedding runtime. `serve --daemon` is the background form, and `CLI_MEMORY_DAEMON_URL` can point the CLI at an explicit daemon API base URL.
 
 See [memory-server.md](memory-server.md) for the REST API.
 

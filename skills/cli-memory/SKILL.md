@@ -6,9 +6,10 @@ description: >
   preferences, goals, tasks, relationships, or facts; when the user refers to
   previous work or asks to remember something; and when current work produces
   information worth carrying forward. Loading this Skill does not imply a write:
-  store only candidates with importance 7 or higher. Do not use for transient
-  current-turn details, raw transcripts, sensitive data, or conceptual questions
-  about memory.
+  store candidates with importance 5 or higher, using working-tier memory for
+  5-6 and long-term memory for 7 or higher. Do not use for transient current-
+  turn details, raw transcripts, sensitive data, or conceptual questions about
+  memory.
 ---
 
 # cli-memory
@@ -47,7 +48,7 @@ Inputs are the current query or memory candidate, the available topics, a stable
    cli-memory tools <toolName>
    ```
 
-5. Before answering when durable context may matter, call `search-memories`. For complex or multi-hop questions, prefer `retrieve-context` and make focused follow-up searches.
+5. Before answering when durable context may matter, call `search-memories`. For complex or multi-hop questions, prefer `retrieve-context`; it should favor long-term memories first and only supplement from working-tier memories when needed.
 6. If `list-memories`, `search-memories`, or another read fails with a message that the topic requires schema migration, stop normal memory operations for that topic and run:
 
    ```bash
@@ -63,7 +64,7 @@ Inputs are the current query or memory candidate, the available topics, a stable
    ```
 
 8. Before storing, search the same `topicKey` for an existing related memory. Update or merge the canonical memory instead of creating a duplicate.
-9. Before every write, score the candidate's durability and future usefulness from 0 to 10. If `importance < 7`, skip the write and do not call `store-memory`; Skill activation alone is never permission to persist data.
+9. Before every write, score the candidate's durability and future usefulness from 0 to 10. If `importance < 5`, skip the write and do not call `store-memory`. Use `importance` 5-6 for working-tier memories and 7 or higher for long-term memories; Skill activation alone is never permission to persist data.
 10. If `list-memories` or `search-memories` returns `vectorCompatibility` with a `reindexHint`, treat that as maintenance guidance for the topic. Continue with current results when possible, and use `reindex-topic` or `cli-memory reindex --topic <topicKey> --mode stale` when vector compatibility matters for the task.
 11. For qualifying writes, explicitly choose `summary`, `memoryType`, `importance`, and useful `tags`, `people`, or `confidence` when known. Valid memory types are `Preference`, `Fact`, `Relationship`, `Goal`, `Decision`, `Task`, and `Reflection`.
 12. Report only results actually returned by the command. Keep tool output separate from conclusions.
@@ -122,7 +123,7 @@ This keeps the URL indexer simple (static fetch only) while giving you full brow
 ## Guardrails
 
 - Never store raw conversation transcripts, secrets, credentials, sensitive personal data, or transient details.
-- Do not use low-importance overrides merely to bypass the `importance >= 7` long-term memory gate.
+- Do not store low-signal memories merely because the system now accepts lower-importance writes. Scores below 5 should still be skipped.
 - Do not assign a higher score merely because the Skill was triggered. Retrieval relevance and write durability are separate decisions.
 - Keep each memory concise and retrieval-friendly. Consolidate overlapping facts into one canonical memory.
 - Do not reuse an existing topic unless its scope genuinely matches the current context. Prefer a new descriptive topic over contaminating an unrelated one.
@@ -144,8 +145,8 @@ This keeps the URL indexer simple (static fetch only) while giving you full brow
 - Available topics are inspected before memory operations, and an existing topic is reused only when its scope clearly matches.
 - Every memory operation uses an explicit stable `topicKey`; when no existing topic matches, a new descriptive one is used.
 - Relevant durable context is retrieved before it is needed.
-- New writes are durable, explicitly classified, importance 7 or higher, concise, and non-duplicative.
-- Candidates below importance 7 are skipped without attempting a write.
+- New writes are explicitly classified, concise, non-duplicative, and scored appropriately: 5-6 for working-tier memories, 7 or higher for long-term memories.
+- Candidates below importance 5 are skipped without attempting a write.
 - Failures and destructive actions are handled transparently without fabricated success.
 
 ## Validation

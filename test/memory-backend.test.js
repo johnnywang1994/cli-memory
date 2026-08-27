@@ -181,6 +181,97 @@ test('stored memories persist model/version provenance and export/DTOs expose it
   }
 });
 
+test('lower-importance memories are stored as working tier instead of being rejected', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const working = await memory.storeMemory('project', {
+      content: 'Temporary investigation note for this week.',
+      memoryType: 'Task',
+      importance: 6,
+    });
+    const durable = await memory.storeMemory('project', {
+      content: 'The team decided to keep the cache invalidation step.',
+      memoryType: 'Decision',
+      importance: 8,
+    });
+
+    assert.equal(working.tier, 'working');
+    assert.equal(durable.tier, 'long-term');
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('list and search can filter logical working and long-term tiers', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { memory } = loadModules();
+    await memory.storeMemory('project', {
+      content: 'Temporary cache debugging note.',
+      memoryType: 'Task',
+      importance: 6,
+      tags: ['cache'],
+    });
+    await memory.storeMemory('project', {
+      content: 'Permanent cache invalidation decision.',
+      memoryType: 'Decision',
+      importance: 8,
+      tags: ['cache'],
+    });
+
+    const listedWorking = await memory.listMemories('project', { tiers: ['working'], limit: 10, touch: false });
+    const listedLongTerm = await memory.listMemories('project', { tiers: ['long-term'], limit: 10, touch: false });
+    const searchedWorking = await memory.searchMemories('project', 'cache', { tiers: ['working'], limit: 10, touch: false, mode: 'hybrid' });
+    const searchedLongTerm = await memory.searchMemories('project', 'cache', { tiers: ['long-term'], limit: 10, touch: false, mode: 'hybrid' });
+
+    assert.deepEqual(listedWorking.memories.map((item) => item.tier), ['working']);
+    assert.deepEqual(listedLongTerm.memories.map((item) => item.tier), ['long-term']);
+    assert.deepEqual(searchedWorking.memories.map((item) => item.tier), ['working']);
+    assert.deepEqual(searchedLongTerm.memories.map((item) => item.tier), ['long-term']);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('retrieve-context prefers long-term anchors and only supplements with working memories when needed', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { memory } = loadModules();
+    await memory.storeMemory('project', {
+      content: 'Temporary cache debugging note.',
+      memoryType: 'Task',
+      importance: 6,
+      tags: ['cache'],
+    });
+    await memory.storeMemory('project', {
+      content: 'Permanent cache invalidation decision.',
+      memoryType: 'Decision',
+      importance: 8,
+      tags: ['cache'],
+    });
+
+    const longTermOnly = await memory.retrieveContext('project', 'cache', { anchorLimit: 1, touch: false });
+    const supplemented = await memory.retrieveContext('project', 'cache', { anchorLimit: 3, touch: false });
+    const workingOnly = await memory.retrieveContext('project', 'cache', { anchorLimit: 3, tiers: ['working'], touch: false });
+
+    assert.deepEqual(longTermOnly.anchors.map((item) => item.tier), ['long-term']);
+    assert.deepEqual(supplemented.anchors.map((item) => item.tier), ['long-term', 'working']);
+    assert.deepEqual(workingOnly.anchors.map((item) => item.tier), ['working']);
+  } finally {
+    restoreFetch();
+  }
+});
+
 test('default embedding backend uses local transformers with embeddinggemma prompts and auto versioning', async () => {
   const originalModule = global.__cliMemoryTransformersModule;
   global.__cliMemoryTransformersModule = {
