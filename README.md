@@ -62,7 +62,16 @@ cli-memory call search-memories '{"topicKey":"health","query":"warm water","limi
 cli-memory call supersede-memory '{"topicKey":"health","oldId":"mem_001","content":"The user now prefers cold water","memoryType":"Preference","importance":8}'
 ```
 
-### 3. Index documents
+### 3. Review memories with the user
+
+```bash
+cli-memory review --topic health --limit 3
+cli-memory reviewed mem_001 --topic health
+```
+
+`review` returns a small ranked batch of memories worth checking. It does not mutate memory content or usage stats. Use `reviewed` when the user confirms a memory is still correct.
+
+### 4. Index documents
 
 ```bash
 cli-memory doc index ./docs ./notes.md --topic api
@@ -73,7 +82,7 @@ cli-memory doc search "cache invalidation" --topic api --full
 
 Supported local formats: `txt`, `md`, `html`, `csv`, `docx`.
 
-### 4. Use the web console or REST API
+### 5. Use the web console or REST API
 
 ```bash
 cli-memory serve

@@ -170,12 +170,14 @@ test('stored memories persist model/version provenance and export/DTOs expose it
     const dto = server.toMemoryDto(stored);
     assert.equal(dto.embeddingModel, 'test-embed');
     assert.equal(dto.embeddingVersion, 'override-v1');
+    assert.equal(dto.lastReviewedAt, null);
     assert.ok(!Object.hasOwn(dto, 'embeddingProfile'));
     assert.ok(!Object.hasOwn(dto.metadata, 'embeddingProfile'));
 
     const exported = await memory.exportTopic('project');
     assert.equal(exported.formatVersion, 2);
     assert.equal(exported.memories[0].embeddingVersion, 'override-v1');
+    assert.equal(exported.memories[0].lastReviewedAt, null);
     assert.ok(!Object.hasOwn(exported.memories[0], 'embeddingProfile'));
   } finally {
     restoreFetch();
@@ -273,6 +275,157 @@ test('retrieve-context prefers long-term anchors and only supplements with worki
   }
 });
 
+test('review surfaces stale candidates without touching usage signals', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory, db } = loadModules();
+    const old = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+      confidence: 0.6,
+      accessCount: 1,
+    });
+    const fresh = await memory.storeMemory('project', {
+      content: 'The user prefers small CLI dependencies.',
+      memoryType: 'Preference',
+      importance: 8,
+      accessCount: 0,
+    });
+    const recentlyReviewed = await memory.storeMemory('project', {
+      content: 'The user prefers TypeScript for internal tools.',
+      memoryType: 'Preference',
+      importance: 8,
+      accessCount: 0,
+    });
+    await memory.storeMemory('other-topic', {
+      content: 'Other topic memory should not appear.',
+      memoryType: 'Fact',
+      importance: 9,
+    });
+
+    const table = await db.getReadyTopicTable('project');
+    await table.update({
+      where: `id = '${old.id}'`,
+      values: {
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        lastAccess: '2026-01-15T00:00:00.000Z',
+      },
+    });
+    await table.update({
+      where: `id = '${recentlyReviewed.id}'`,
+      values: {
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        lastReviewedAt: new Date().toISOString(),
+        lastAccess: '2026-01-20T00:00:00.000Z',
+      },
+    });
+
+    const before = await memory.listMemories('project', { limit: 10, touch: false, status: ['active'] });
+    const review = await memory.reviewMemories('project', { limit: 5 });
+    const after = await memory.listMemories('project', { limit: 10, touch: false, status: ['active'] });
+
+    assert.equal(review.topicKey, 'project');
+    assert.deepEqual(review.items.map((item) => item.id), [old.id, fresh.id]);
+    assert.deepEqual(review.items[0].review.reasons.sort(), ['high_importance_low_usage', 'low_confidence', 'never_reviewed', 'old'].sort());
+    assert.deepEqual(review.items[1].review.reasons, ['never_reviewed']);
+    assert.equal(review.items[0].lastAccess, before.memories.find((item) => item.id === old.id).lastAccess);
+    assert.equal(review.items[0].accessCount, before.memories.find((item) => item.id === old.id).accessCount);
+    assert.equal(review.remainingCandidates, 0);
+    assert.equal(after.memories.find((item) => item.id === old.id).accessCount, before.memories.find((item) => item.id === old.id).accessCount);
+    assert.equal(after.memories.find((item) => item.id === old.id).lastAccess, before.memories.find((item) => item.id === old.id).lastAccess);
+    assert.ok(!review.items.some((item) => item.id === recentlyReviewed.id));
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('mark reviewed updates only lastReviewedAt and suppresses the next normal review', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory, db } = loadModules();
+    const stored = await memory.storeMemory('project', {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+      accessCount: 1,
+    });
+    const table = await db.getReadyTopicTable('project');
+    await table.update({
+      where: `id = '${stored.id}'`,
+      values: {
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        lastAccess: '2026-01-08T00:00:00.000Z',
+      },
+    });
+
+    const before = await memory.getMemory('project', stored.id, false);
+    const reviewBefore = await memory.reviewMemories('project', { limit: 5 });
+    const marked = await memory.markMemoryReviewed('project', stored.id);
+    const after = await memory.getMemory('project', stored.id, false);
+    const reviewAfter = await memory.reviewMemories('project', { limit: 5 });
+
+    assert.deepEqual(reviewBefore.items.map((item) => item.id), [stored.id]);
+    assert.equal(marked.id, stored.id);
+    assert.equal(marked.reviewed, true);
+    assert.ok(marked.lastReviewedAt);
+    assert.equal(after.content, before.content);
+    assert.equal(after.updatedAt, before.updatedAt);
+    assert.equal(after.lastAccess, before.lastAccess);
+    assert.equal(after.accessCount, before.accessCount);
+    assert.equal(after.lastReviewedAt, marked.lastReviewedAt);
+    assert.equal(reviewAfter.items.length, 0);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('reviewed merge and supersede outputs stamp the surviving active memory', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [[String(body.input).length, 1]] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const mergeTarget = await memory.storeMemory('project', {
+      content: 'The user prefers Go for CLI applications.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const mergeSource = await memory.storeMemory('project', {
+      content: 'Go is preferred for standalone CLI tooling.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const merged = await memory.mergeMemory('project', mergeTarget.id, mergeSource.id);
+    assert.ok(merged.lastReviewedAt);
+
+    const oldMemory = await memory.storeMemory('project', {
+      content: 'The user prefers Node.js for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 8,
+    });
+    const superseded = await memory.supersedeMemory('project', oldMemory.id, {
+      content: 'The user prefers Go for standalone CLI tools.',
+      memoryType: 'Preference',
+      importance: 9,
+    });
+    assert.equal(superseded.superseded.lastReviewedAt, null);
+    assert.ok(superseded.replacement.lastReviewedAt);
+  } finally {
+    restoreFetch();
+  }
+});
+
 test('supersede with new content preserves old memory history and default search returns only the active replacement', async () => {
   const restoreFetch = withFetchStub(async (_url, options) => {
     const body = JSON.parse(String(options.body));
@@ -301,6 +454,8 @@ test('supersede with new content preserves old memory history and default search
     assert.equal(result.superseded.validTo, result.replacement.validFrom);
     assert.equal(result.replacement.status, 'active');
     assert.deepEqual(result.replacement.supersedes, [oldMemory.id]);
+    assert.ok(result.replacement.lastReviewedAt);
+    assert.equal(result.superseded.lastReviewedAt, null);
 
     const normalSearch = await memory.searchMemories('project', 'preferred CLI tools', { touch: false });
     const historicalSearch = await memory.searchMemories('project', 'preferred CLI tools', { touch: false, status: ['active', 'superseded'] });
@@ -736,9 +891,67 @@ test('schema migration initializes supersede lifecycle defaults without rewritin
     assert.deepEqual(migrated.supersededBy, []);
     assert.equal(migrated.validFrom, '2026-01-10T10:00:00.000Z');
     assert.equal(migrated.validTo, null);
+    assert.equal(migrated.lastReviewedAt, null);
+    const reviewed = await loaded.memory.markMemoryReviewed('legacy-topic', 'legacy-1');
+    assert.equal(reviewed.reviewed, true);
     const table = await loaded.db.getReadyTopicTable('legacy-topic');
     const vectors = await table.query().select(['vector']).limit(1).toArray();
     assert.deepEqual(Array.from(vectors[0].vector), [1, 2]);
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('schema migration rebuilds broken null-typed review fields so reviewed writes succeed', async () => {
+  const restoreFetch = withFetchStub(async () => {
+    throw new Error('migration should not regenerate embeddings');
+  });
+  try {
+    const loaded = loadModules();
+    const tableName = `${loaded.config.TABLE_PREFIX}${Buffer.from('broken-review-topic', 'utf8').toString('hex')}`;
+    const db = await loaded.db.getDb();
+    await db.createTable(tableName, [{
+      id: 'broken-1',
+      topicKey: 'broken-review-topic',
+      content: 'Legacy reviewable memory',
+      summary: 'Legacy reviewable memory',
+      memoryType: 'Fact',
+      importance: 8,
+      tagsJson: '[]',
+      tagsText: '',
+      peopleJson: '[]',
+      peopleText: '',
+      status: 'active',
+      supersedesJson: '[]',
+      supersededByJson: '[]',
+      confidence: 0.8,
+      source: '',
+      validFrom: '2026-01-10T10:00:00.000Z',
+      validTo: '',
+      createdAt: '2026-01-10T10:00:00.000Z',
+      updatedAt: '2026-01-10T10:00:00.000Z',
+      lastAccess: '2026-01-10T10:00:00.000Z',
+      accessCount: 0,
+      decay: 0.01,
+      version: 1,
+      searchableText: 'Legacy reviewable memory',
+      embeddingModel: '',
+      embeddingVersion: '',
+      vector: [1, 2],
+    }], { mode: 'create' });
+    const table = await db.openTable(tableName);
+    await table.addColumns([
+      { name: 'sourceConversation', valueSql: 'NULL' },
+      { name: 'lastReviewedAt', valueSql: 'NULL' },
+    ]);
+
+    const result = await loaded.memory.migrateTopicSchema('broken-review-topic');
+    assert.equal(result.migrated, true);
+    assert.equal(result.reason, 'rebuilt');
+
+    const reviewed = await loaded.memory.markMemoryReviewed('broken-review-topic', 'broken-1');
+    assert.equal(reviewed.reviewed, true);
+    assert.ok(reviewed.lastReviewedAt);
   } finally {
     restoreFetch();
   }
@@ -1300,7 +1513,7 @@ test('fixed multilingual retrieval formatting supports cross-lingual vector retr
   }
 });
 
-test('cli exposes the reindex and supersede tool surfaces', () => {
+test('cli exposes the review, reindex, and supersede tool surfaces', () => {
   const env = {
     ...process.env,
     MEMORY_LANCEDB_URI: fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-cli-')),
@@ -1316,6 +1529,22 @@ test('cli exposes the reindex and supersede tool surfaces', () => {
   assert.equal(tools.status, 0, tools.stderr);
   const toolsJson = JSON.parse(tools.stdout);
   assert.equal(toolsJson.tools[0]?.name, 'reindex-topic');
+
+  const reviewTool = spawnSync(process.execPath, ['bin/cli-memory.js', 'tools', 'review-memories'], {
+    cwd: repoRoot,
+    env,
+    encoding: 'utf-8',
+  });
+  assert.equal(reviewTool.status, 0, reviewTool.stderr);
+  assert.equal(JSON.parse(reviewTool.stdout).tools[0]?.name, 'review-memories');
+
+  const reviewedTool = spawnSync(process.execPath, ['bin/cli-memory.js', 'tools', 'mark-memory-reviewed'], {
+    cwd: repoRoot,
+    env,
+    encoding: 'utf-8',
+  });
+  assert.equal(reviewedTool.status, 0, reviewedTool.stderr);
+  assert.equal(JSON.parse(reviewedTool.stdout).tools[0]?.name, 'mark-memory-reviewed');
 
   const supersedeTool = spawnSync(process.execPath, ['bin/cli-memory.js', 'tools', 'supersede-memory'], {
     cwd: repoRoot,
@@ -1335,4 +1564,15 @@ test('cli exposes the reindex and supersede tool surfaces', () => {
   assert.equal(reindexJson.mode, 'stale');
   assert.equal(reindexJson.reindexed, 0);
   assert.equal(reindexJson.activeEmbedding.embeddingVersion, 'cli-v1');
+
+  const review = spawnSync(process.execPath, ['bin/cli-memory.js', 'review', '--topic', 'empty-topic', '--mode', 'stale'], {
+    cwd: repoRoot,
+    env,
+    encoding: 'utf-8',
+  });
+  assert.equal(review.status, 0, review.stderr);
+  const reviewJson = JSON.parse(review.stdout);
+  assert.equal(reviewJson.mode, 'stale');
+  assert.equal(reviewJson.returned, 0);
+  assert.deepEqual(reviewJson.items, []);
 });

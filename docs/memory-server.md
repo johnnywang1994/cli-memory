@@ -90,9 +90,17 @@ such as `active` and `completed`.
 Detail/list records include `id`, `topic`, `topicKey`, `content`, `summary`,
 `memoryType`, `importance`, `tier`, `tags`, `people`, `status`, `supersedes`,
 `supersededBy`, `confidence`, `source`, `sourceConversation`, `validFrom`,
-`validTo`, `createdAt`, `updatedAt`, `lastAccess`, `accessCount`, `version`,
-`decay`, `embeddingModel`, and `embeddingVersion`. Legacy `text` and
-`metadata` fields are also present.
+`validTo`, `createdAt`, `updatedAt`, `lastReviewedAt`, `lastAccess`,
+`accessCount`, `version`, `decay`, `embeddingModel`, and `embeddingVersion`.
+Legacy `text` and `metadata` fields are also present.
+
+The tool router also exposes review-oriented machine calls:
+
+- `review-memories`
+- `mark-memory-reviewed`
+
+`review-memories` is read-only candidate selection for agent-driven memory
+curation. It does not increment `accessCount` or update `lastAccess`.
 
 List and search responses may also include `vectorCompatibility` and
 `reindexHint` when the topic still has legacy rows, rows embedded with a

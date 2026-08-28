@@ -68,6 +68,7 @@ export function toMemoryDto(m: MemoryRecord) {
     validTo: m.validTo,
     createdAt: m.createdAt,
     updatedAt: m.updatedAt,
+    lastReviewedAt: m.lastReviewedAt,
     lastAccess: m.lastAccess,
     accessCount: m.accessCount,
     version: m.version,
@@ -89,6 +90,7 @@ export function toMemoryDto(m: MemoryRecord) {
       sourceConversation: m.sourceConversation,
       validFrom: m.validFrom,
       validTo: m.validTo,
+      lastReviewedAt: m.lastReviewedAt,
       embeddingModel: m.embeddingModel,
       embeddingVersion: m.embeddingVersion,
     },
@@ -177,7 +179,7 @@ function memoryInput(body: unknown, requireContent: boolean) {
     invalid('metadata must be an object');
   }
   const merged = { ...(metadata as Record<string, unknown> | undefined), ...value };
-  for (const reserved of ['supersedes', 'supersededBy', 'validFrom', 'validTo']) {
+  for (const reserved of ['supersedes', 'supersededBy', 'validFrom', 'validTo', 'lastReviewedAt']) {
     if (merged[reserved] !== undefined) {
       invalid(`${reserved} is reserved for supersede-memory`);
     }

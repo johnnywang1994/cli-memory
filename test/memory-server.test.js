@@ -14,7 +14,7 @@ const record = {
   memoryType: 'Task', importance: 8, tier: 'long-term', tags: ['mvp'], people: [], status: 'active', confidence: 0.8,
   supersedes: [], supersededBy: [], validFrom: '2026-01-01T00:00:00.000Z', validTo: null,
   source: 'test', sourceConversation: null, createdAt: '2026-01-01T00:00:00.000Z',
-  updatedAt: '2026-01-02T00:00:00.000Z', lastAccess: '2026-01-02T00:00:00.000Z',
+  updatedAt: '2026-01-02T00:00:00.000Z', lastReviewedAt: null, lastAccess: '2026-01-02T00:00:00.000Z',
   accessCount: 2, version: 3, decay: 0.01,
   embeddingModel: 'nomic-embed-text', embeddingVersion: 'sha256:test',
 };
@@ -115,7 +115,7 @@ test('management detail returns the complete DTO and API misses stay JSON', asyn
   const detail = await fetch(`${base}/api/topics/project/memories/m1`);
   assert.equal(detail.status, 200);
   const body = await detail.json();
-  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tier', 'tags', 'people', 'status', 'supersedes', 'supersededBy', 'confidence', 'source', 'sourceConversation', 'validFrom', 'validTo', 'createdAt', 'updatedAt', 'lastAccess', 'accessCount', 'version', 'decay', 'embeddingModel', 'embeddingVersion']) {
+  for (const field of ['id', 'topic', 'content', 'summary', 'memoryType', 'importance', 'tier', 'tags', 'people', 'status', 'supersedes', 'supersededBy', 'confidence', 'source', 'sourceConversation', 'validFrom', 'validTo', 'createdAt', 'updatedAt', 'lastReviewedAt', 'lastAccess', 'accessCount', 'version', 'decay', 'embeddingModel', 'embeddingVersion']) {
     assert.ok(Object.hasOwn(body.data, field), field);
   }
   assert.ok(!Object.hasOwn(body.data, 'embeddingProfile'));
@@ -263,6 +263,7 @@ test('rejects malformed memory fields before calling the service', async (t) => 
     { content: 'x', source: [] },
     { content: 'x', supersededBy: ['m2'] },
     { content: 'x', validFrom: '2026-01-01T00:00:00.000Z' },
+    { content: 'x', lastReviewedAt: '2026-01-01T00:00:00.000Z' },
     { content: ['not', 'text'] },
   ];
   for (const body of invalidBodies) {

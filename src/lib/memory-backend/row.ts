@@ -32,6 +32,7 @@ export type PreparedMemoryFields = {
   source: string | null;
   validFrom: string | null;
   validTo: string | null;
+  lastReviewedAt: string | null;
   accessCount: number;
   decay: number;
   version: number;
@@ -52,6 +53,7 @@ type PrepareMemoryFieldArgs = {
   source?: string | null;
   validFrom?: string | null;
   validTo?: string | null;
+  lastReviewedAt?: string | null;
   accessCount?: number;
   decay?: number;
   version?: number;
@@ -74,6 +76,7 @@ export function prepareMemoryFields(args: PrepareMemoryFieldArgs): PreparedMemor
     source: args.source?.trim() || null,
     validFrom: args.validFrom?.trim() || null,
     validTo: args.validTo?.trim() || null,
+    lastReviewedAt: args.lastReviewedAt?.trim() || null,
     accessCount: normalizeAccessCount(args.accessCount),
     decay: normalizeDecay(args.decay),
     version: normalizeVersion(args.version),
@@ -140,6 +143,7 @@ export async function buildMemoryRow(
     validTo: fields.validTo ?? '',
     createdAt,
     updatedAt: options.updatedAt ?? now,
+    lastReviewedAt: fields.lastReviewedAt ?? '',
     lastAccess: options.lastAccess ?? options.updatedAt ?? now,
     accessCount: fields.accessCount,
     decay: fields.decay,
@@ -167,6 +171,7 @@ export function buildMemoryUpdateValues(row: MemoryRow, options?: { lastAccess?:
     validFrom: row.validFrom,
     validTo: row.validTo,
     updatedAt: row.updatedAt,
+    lastReviewedAt: row.lastReviewedAt,
     lastAccess: options?.lastAccess ?? row.lastAccess,
     accessCount: row.accessCount,
     decay: row.decay,

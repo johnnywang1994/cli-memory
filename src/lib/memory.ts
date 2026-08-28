@@ -21,7 +21,7 @@ import { buildMemoryEmbeddingPayload, buildMemoryRow, buildMemoryUpdateValues, p
 import { buildFilterClause, buildVectorCompatibilityFilter, combineFilterClauses, rerankSearchResults } from './memory-backend/search';
 import { ACTIVE_MEMORY_STATUS, LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, SUPERSEDED_MEMORY_STATUS, type MemoryRecord } from './memory-backend/types';
 export { ACTIVE_MEMORY_STATUS, LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, SUPERSEDED_MEMORY_STATUS };
-import { buildSearchableText, normalizeImportance, requireTrimmed } from './memory-backend/utils';
+import { buildSearchableText, normalizeImportance, normalizeTags, requireTrimmed } from './memory-backend/utils';
 import { extractConversationCandidates } from './memory-extraction';
 
 // ---------------------------------------------------------------------------
@@ -43,6 +43,7 @@ export type MemoryInput = {
   source?: string | null;
   validFrom?: string | null;
   validTo?: string | null;
+  lastReviewedAt?: string | null;
   accessCount?: number;
   decay?: number;
   version?: number;
@@ -186,6 +187,32 @@ export type RetrieveContextInput = {
   touch?: boolean;
 };
 
+export const REVIEW_MODE_VALUES = ['default', 'stale'] as const;
+export const REVIEW_REASON_VALUES = ['never_reviewed', 'old', 'low_confidence', 'high_importance_low_usage'] as const;
+
+export type ReviewMode = typeof REVIEW_MODE_VALUES[number];
+export type ReviewReason = typeof REVIEW_REASON_VALUES[number];
+
+export type ReviewMemoriesInput = {
+  limit?: number;
+  offset?: number;
+  mode?: ReviewMode;
+  reasons?: ReviewReason[];
+  olderThanDays?: number;
+  minImportance?: number;
+  memoryTypes?: string[];
+  tiers?: string[];
+  status?: string[];
+  includeReviewed?: boolean;
+};
+
+export type ReviewCandidate = MemoryRecord & {
+  review: {
+    priority: number;
+    reasons: ReviewReason[];
+  };
+};
+
 export type SupersedeMemoryResult = {
   changed: boolean;
   reason?: string;
@@ -193,8 +220,20 @@ export type SupersedeMemoryResult = {
   replacement: MemoryRecord;
 };
 
+export type MarkMemoryReviewedResult = {
+  id: string;
+  reviewed: true;
+  lastReviewedAt: string;
+};
+
 export const EXPORT_FORMAT_VERSION = 2;
 const LEGACY_VECTOR_PROVENANCE_CLAUSE = "(embeddingModel IS NULL OR embeddingModel = '' OR embeddingVersion IS NULL OR embeddingVersion = '')";
+const REVIEW_DEFAULT_LIMIT = 5;
+const REVIEW_OLD_THRESHOLD_DAYS = 90;
+const REVIEW_COOLDOWN_DAYS = 30;
+const REVIEW_LOW_USAGE_AGE_DAYS = 30;
+const REVIEW_LOW_USAGE_MAX_ACCESS = 1;
+const REVIEW_LOW_CONFIDENCE_THRESHOLD = 0.7;
 
 export const MEMORY_ROOT = DB_URI;
 
@@ -214,6 +253,7 @@ function buildLifecycleUpdateValues(memory: MemoryRecord, overrides: Partial<Mem
     validFrom: next.validFrom,
     validTo: next.validTo ?? '',
     updatedAt: next.updatedAt,
+    lastReviewedAt: next.lastReviewedAt ?? '',
     version: next.version,
     searchableText: buildSearchableText({
       summary: next.summary,
@@ -272,6 +312,111 @@ function assertAllowedGenericStatus(status: string | undefined): void {
     return;
   }
   throw new Error('status must be one of: active, completed');
+}
+
+function normalizeReviewMode(mode: ReviewMode | undefined): ReviewMode {
+  if (!mode) {
+    return 'default';
+  }
+  if ((REVIEW_MODE_VALUES as readonly string[]).includes(mode)) {
+    return mode;
+  }
+  throw new Error(`mode must be one of: ${REVIEW_MODE_VALUES.join(', ')}`);
+}
+
+function normalizeReviewReasons(reasons: string[] | undefined): ReviewReason[] | undefined {
+  if (!reasons || reasons.length === 0) {
+    return undefined;
+  }
+  const normalized = normalizeTags(reasons).map((reason: string) => reason.toLowerCase()) as ReviewReason[];
+  for (const reason of normalized) {
+    if (!(REVIEW_REASON_VALUES as readonly string[]).includes(reason)) {
+      throw new Error(`reason must be one of: ${REVIEW_REASON_VALUES.join(', ')}`);
+    }
+  }
+  return normalized;
+}
+
+function normalizeReviewLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  return Math.min(100, Math.max(1, Math.trunc(value)));
+}
+
+function normalizeReviewOffset(value: number | undefined): number {
+  if (value === undefined) {
+    return 0;
+  }
+  return Math.max(0, Math.trunc(value));
+}
+
+function normalizeReviewDays(value: number | undefined, fallback: number): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  return Math.max(0, Math.trunc(value));
+}
+
+function getReviewAgeStart(memory: MemoryRecord): string {
+  return memory.lastReviewedAt ?? memory.updatedAt ?? memory.createdAt;
+}
+
+function getAgeDaysSince(iso: string, now: number): number {
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) {
+    return 0;
+  }
+  return Math.max(0, (now - parsed) / 86400000);
+}
+
+function clampPriority(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function scoreReviewCandidate(memory: MemoryRecord, input: Required<Pick<ReviewMemoriesInput, 'olderThanDays' | 'includeReviewed'>> & { mode: ReviewMode; reasons?: ReviewReason[] }, now: number): ReviewCandidate | null {
+  const reviewAgeDays = getAgeDaysSince(getReviewAgeStart(memory), now);
+  if (!input.includeReviewed && memory.lastReviewedAt && reviewAgeDays < REVIEW_COOLDOWN_DAYS) {
+    return null;
+  }
+
+  const modeReasons = input.mode === 'stale'
+    ? new Set<ReviewReason>(['never_reviewed', 'old', 'high_importance_low_usage'])
+    : new Set<ReviewReason>(REVIEW_REASON_VALUES);
+  const explicitReasons = input.reasons ? new Set<ReviewReason>(input.reasons) : null;
+
+  const weightedReasons: Array<{ reason: ReviewReason; weight: number }> = [];
+  if (memory.lastReviewedAt === null) {
+    weightedReasons.push({ reason: 'never_reviewed', weight: 0.15 });
+  }
+  if (reviewAgeDays >= input.olderThanDays) {
+    weightedReasons.push({ reason: 'old', weight: 0.30 });
+  }
+  if (memory.confidence < REVIEW_LOW_CONFIDENCE_THRESHOLD) {
+    weightedReasons.push({ reason: 'low_confidence', weight: 0.25 });
+  }
+  if (memory.importance >= LONG_TERM_IMPORTANCE_THRESHOLD && reviewAgeDays >= REVIEW_LOW_USAGE_AGE_DAYS && memory.accessCount <= REVIEW_LOW_USAGE_MAX_ACCESS) {
+    weightedReasons.push({ reason: 'high_importance_low_usage', weight: 0.20 });
+  }
+
+  const filtered = weightedReasons.filter(({ reason }) => modeReasons.has(reason) && (!explicitReasons || explicitReasons.has(reason)));
+  if (filtered.length === 0) {
+    return null;
+  }
+
+  let priority = filtered.reduce((total, item) => total + item.weight, 0);
+  priority += Math.min(0.10, reviewAgeDays / Math.max(1, input.olderThanDays * 4) * 0.10);
+  if (memory.tier === 'long-term') {
+    priority += 0.05;
+  }
+
+  return {
+    ...memory,
+    review: {
+      priority: clampPriority(priority),
+      reasons: filtered.map((item) => item.reason),
+    },
+  };
 }
 
 async function findMemoryByIdInOtherTopic(currentTopicKey: string, memoryId: string): Promise<MemoryRecord | null> {
@@ -370,6 +515,7 @@ async function rebuildTopicEmbeddings(topicKey: string, memories: MemoryRecord[]
       source: memory.source,
       validFrom: memory.validFrom,
       validTo: memory.validTo,
+      lastReviewedAt: memory.lastReviewedAt,
       accessCount: memory.accessCount,
       decay: memory.decay,
       version: memory.version,
@@ -443,6 +589,7 @@ export async function storeMemory(topicKey: string, input: MemoryInput, options:
     source: input.source,
     validFrom: input.validFrom,
     validTo: input.validTo,
+    lastReviewedAt: input.lastReviewedAt,
     accessCount: input.accessCount,
     decay: input.decay,
     version: input.version,
@@ -635,6 +782,7 @@ export async function updateMemory(topicKey: string, id: string, input: MemoryUp
     source: input.source === undefined ? existing.source : input.source,
     validFrom: input.validFrom === undefined ? existing.validFrom : input.validFrom,
     validTo: input.validTo === undefined ? existing.validTo : input.validTo,
+    lastReviewedAt: input.lastReviewedAt === undefined ? existing.lastReviewedAt : input.lastReviewedAt,
     accessCount: input.accessCount ?? existing.accessCount,
     decay: input.decay ?? existing.decay,
     version: input.version ?? existing.version + 1,
@@ -774,6 +922,7 @@ export async function supersedeMemory(topicKey: string, oldId: string, input: Su
   }
 
   if (!replacement) {
+    const changedAt = new Date().toISOString();
     replacement = await storeMemory(normalizedTopicKey, {
       content: replacementContent as string,
       memoryType: input.memoryType,
@@ -786,6 +935,7 @@ export async function supersedeMemory(topicKey: string, oldId: string, input: Su
       supersedes: [oldMemory.id],
       supersededBy: [],
       validTo: null,
+      lastReviewedAt: changedAt,
     }, { allowLifecycleMutation: true });
     createdReplacement = true;
   }
@@ -809,6 +959,7 @@ export async function supersedeMemory(topicKey: string, oldId: string, input: Su
     ...replacement,
     status: ACTIVE_MEMORY_STATUS,
     supersedes: uniqueIds([...replacement.supersedes, oldMemory.id]),
+    lastReviewedAt: changedAt,
     updatedAt: createdReplacement ? replacement.updatedAt : changedAt,
     version: createdReplacement ? replacement.version : replacement.version + 1,
   };
@@ -1059,6 +1210,7 @@ export async function importTopic(
       source: memory.source,
       validFrom: memory.validFrom,
       validTo: memory.validTo,
+      lastReviewedAt: memory.lastReviewedAt,
       accessCount: memory.accessCount,
       decay: memory.decay,
       version: memory.version,
@@ -1093,6 +1245,7 @@ export async function importTopic(
       supersededBy: uniqueIds([...existing.supersededBy, ...remappedSupersededBy]),
       validFrom: existing.validFrom ?? skipped.memory.validFrom,
       validTo: existing.validTo ?? skipped.memory.validTo,
+      lastReviewedAt: existing.lastReviewedAt ?? skipped.memory.lastReviewedAt,
       updatedAt: new Date().toISOString(),
       version: existing.version + 1,
     };
@@ -1226,6 +1379,90 @@ export async function pruneMemories(topicKey: string, input: PruneMemoriesInput 
     await table.delete(`id = '${escapeSqlString(candidate.id)}'`);
   }
   return { topicKey: normalizedTopicKey, dryRun: false, candidateCount: candidates.length, candidates, prunedCount: candidates.length };
+}
+
+export async function reviewMemories(topicKey: string, input: ReviewMemoriesInput = {}) {
+  const normalizedTopicKey = requireTopicKey(topicKey);
+  const table = await getReadyTopicTable(normalizedTopicKey);
+  const mode = normalizeReviewMode(input.mode);
+  const limit = normalizeReviewLimit(input.limit, REVIEW_DEFAULT_LIMIT);
+  const offset = normalizeReviewOffset(input.offset);
+  const olderThanDays = normalizeReviewDays(input.olderThanDays, REVIEW_OLD_THRESHOLD_DAYS);
+  const reasons = normalizeReviewReasons(input.reasons);
+  const status = input.status?.length ? input.status : [ACTIVE_MEMORY_STATUS];
+
+  if (!table) {
+    return {
+      topic: normalizedTopicKey,
+      topicKey: normalizedTopicKey,
+      mode,
+      returned: 0,
+      remainingCandidates: 0,
+      items: [] as ReviewCandidate[],
+    };
+  }
+
+  let query = table
+    .query()
+    .select(MEMORY_SELECT_COLUMNS as unknown as string[])
+    .orderBy({ columnName: 'updatedAt', ascending: false });
+  const clause = buildFilterClause({
+    memoryTypes: input.memoryTypes,
+    tiers: input.tiers,
+    status,
+    minImportance: input.minImportance,
+  });
+  if (clause) {
+    query = query.where(clause);
+  }
+
+  const now = Date.now();
+  const memories = (await query.toArray()).map((row) => toMemoryRecord(row as Record<string, unknown>));
+  const candidates = memories
+    .map((memory) => scoreReviewCandidate(memory, { mode, reasons, olderThanDays, includeReviewed: input.includeReviewed === true }, now))
+    .filter((memory): memory is ReviewCandidate => Boolean(memory))
+    .sort((left, right) => {
+      if (left.review.priority !== right.review.priority) {
+        return right.review.priority - left.review.priority;
+      }
+      const leftReviewAge = Date.parse(getReviewAgeStart(left));
+      const rightReviewAge = Date.parse(getReviewAgeStart(right));
+      if (leftReviewAge !== rightReviewAge) {
+        return leftReviewAge - rightReviewAge;
+      }
+      return right.importance - left.importance;
+    });
+
+  const items = candidates.slice(offset, offset + limit);
+  return {
+    topic: normalizedTopicKey,
+    topicKey: normalizedTopicKey,
+    mode,
+    returned: items.length,
+    remainingCandidates: Math.max(0, candidates.length - offset - items.length),
+    items,
+  };
+}
+
+export async function markMemoryReviewed(topicKey: string, memoryId: string): Promise<MarkMemoryReviewedResult> {
+  const normalizedTopicKey = requireTopicKey(topicKey);
+  const normalizedMemoryId = requireTrimmed(memoryId, 'memoryId');
+  const table = await getReadyTopicTable(normalizedTopicKey);
+  if (!table) {
+    throw buildMemoryNotFoundError(normalizedMemoryId);
+  }
+
+  const existing = await getMemoryById(normalizedTopicKey, normalizedMemoryId);
+  if (!existing) {
+    throw buildMemoryNotFoundError(normalizedMemoryId);
+  }
+
+  const lastReviewedAt = new Date().toISOString();
+  await table.update({
+    where: `id = '${escapeSqlString(normalizedMemoryId)}'`,
+    values: { lastReviewedAt },
+  });
+  return { id: normalizedMemoryId, reviewed: true, lastReviewedAt };
 }
 
 async function searchMemoriesWithTierPreference(topicKey: string, query: string, filter: MemoryFilter, limit: number): Promise<MemoryRecord[]> {

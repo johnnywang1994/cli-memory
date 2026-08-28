@@ -42,6 +42,7 @@ export const MEMORY_SELECT_COLUMNS = [
   'validTo',
   'createdAt',
   'updatedAt',
+  'lastReviewedAt',
   'lastAccess',
   'accessCount',
   'decay',
@@ -61,10 +62,11 @@ const REQUIRED_FIELDS: Array<lancedb.AddColumnsSql> = [
   { name: 'supersedesJson', valueSql: "'[]'" },
   { name: 'supersededByJson', valueSql: "'[]'" },
   { name: 'confidence', valueSql: `${DEFAULT_CONFIDENCE}` },
-  { name: 'sourceConversation', valueSql: 'NULL' },
+  { name: 'sourceConversation', valueSql: "''" },
   { name: 'source', valueSql: "''" },
   { name: 'validFrom', valueSql: "coalesce(createdAt, '')" },
   { name: 'validTo', valueSql: "''" },
+  { name: 'lastReviewedAt', valueSql: "''" },
   { name: 'lastAccess', valueSql: "coalesce(updatedAt, createdAt, '')" },
   { name: 'accessCount', valueSql: '0' },
   { name: 'decay', valueSql: `${DEFAULT_DECAY}` },
@@ -265,6 +267,7 @@ function buildMigratedValues(row: Record<string, unknown>) {
   const validFrom = parseString((row as Record<string, unknown>).validFrom, createdAt);
   const validTo = parseNullableString((row as Record<string, unknown>).validTo);
   const updatedAt = parseString(row.updatedAt, createdAt);
+  const lastReviewedAt = parseNullableString((row as Record<string, unknown>).lastReviewedAt);
   const lastAccess = parseString(row.lastAccess, updatedAt);
   const accessCount = normalizeAccessCount(parseNumber(row.accessCount, 0));
   const decay = normalizeDecay(parseNumber(row.decay, DEFAULT_DECAY));
@@ -282,9 +285,10 @@ function buildMigratedValues(row: Record<string, unknown>) {
     supersedesJson: JSON.stringify(supersedes),
     supersededByJson: JSON.stringify(supersededBy),
     confidence,
-    sourceConversation,
+    sourceConversation: sourceConversation ?? '',
     validFrom,
     validTo: validTo ?? '',
+    lastReviewedAt: lastReviewedAt ?? '',
     lastAccess,
     accessCount,
     decay,
@@ -314,9 +318,13 @@ function schemaNeedsTopicMigration(schema: { fields: Array<{ name: string; type?
   }
   const embeddingModelField = fieldMap.get('embeddingModel');
   const embeddingVersionField = fieldMap.get('embeddingVersion');
+  const sourceConversationField = fieldMap.get('sourceConversation');
+  const lastReviewedAtField = fieldMap.get('lastReviewedAt');
   return Boolean(
     (embeddingModelField && fieldHasBrokenNullType(embeddingModelField))
     || (embeddingVersionField && fieldHasBrokenNullType(embeddingVersionField))
+    || (sourceConversationField && fieldHasBrokenNullType(sourceConversationField))
+    || (lastReviewedAtField && fieldHasBrokenNullType(lastReviewedAtField))
   );
 }
 
@@ -364,6 +372,7 @@ function buildRecreatedRow(topicKey: string, row: Record<string, unknown>): Memo
     validTo: migrated.validTo ?? '',
     createdAt,
     updatedAt,
+    lastReviewedAt: migrated.lastReviewedAt ?? '',
     lastAccess,
     accessCount: migrated.accessCount,
     decay: migrated.decay,
@@ -485,6 +494,7 @@ export function toMemoryRecord(row: Record<string, unknown>): MemoryRecord {
     validTo: parseNullableString(row.validTo),
     createdAt: String(row.createdAt ?? ''),
     updatedAt: String(row.updatedAt ?? ''),
+    lastReviewedAt: parseNullableString(row.lastReviewedAt),
     lastAccess: parseString(row.lastAccess, String(row.updatedAt ?? '')),
     accessCount: normalizeAccessCount(parseNumber(row.accessCount, 0)),
     decay: normalizeDecay(parseNumber(row.decay, DEFAULT_DECAY)),

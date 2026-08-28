@@ -27,6 +27,7 @@ export type MemoryRow = {
   validTo: string | null;
   createdAt: string;
   updatedAt: string;
+  lastReviewedAt: string | null;
   lastAccess: string;
   accessCount: number;
   decay: number;
@@ -57,6 +58,7 @@ export type MemoryRecord = {
   validTo: string | null;
   createdAt: string;
   updatedAt: string;
+  lastReviewedAt: string | null;
   lastAccess: string;
   accessCount: number;
   decay: number;

@@ -28,7 +28,10 @@ import {
   importTopic,
   listMemories,
   listTopics,
+  markMemoryReviewed,
   MEMORY_ROOT,
+  REVIEW_MODE_VALUES,
+  REVIEW_REASON_VALUES,
   MEMORY_TIER_VALUES,
   MEMORY_TYPE_VALUES,
   migrateTopicSchema,
@@ -37,6 +40,7 @@ import {
   reindexTopic,
   reflectTopic,
   requireTopicKey,
+  reviewMemories,
   retrieveContext,
   searchMemories,
   storeMemory,
@@ -74,7 +78,7 @@ type MemoryCommandOptions = {
   input?: string;
   file?: string;
   output?: string;
-  mode?: 'merge' | 'replace' | 'stale' | 'all';
+  mode?: 'merge' | 'replace' | 'default' | 'stale' | 'all';
   searchMode?: 'vector' | 'fts' | 'hybrid';
   regenerateIds?: boolean;
   allowLowImportance?: boolean;
@@ -92,8 +96,10 @@ type MemoryCommandOptions = {
   version?: number;
   limit?: number;
   offset?: number;
+  olderThanDays?: number;
   touch?: boolean;
   stdin?: boolean;
+  reason?: string;
   memoryTypes?: string;
   tiers?: string;
   createdAfter?: string;
@@ -104,6 +110,7 @@ type MemoryCommandOptions = {
   siblings?: number;
   full?: boolean;
   daemon?: boolean;
+  includeReviewed?: boolean;
 };
 
 const program = new Command();
@@ -120,6 +127,8 @@ const MEMORY_TOOL_SPECS = [
   { name: 'list-memories', description: 'List memories under a topic', input: ['topicKey'] },
   { name: 'search-memories', description: 'Search memories under a topic', input: ['topicKey', 'query'] },
   { name: 'retrieve-context', description: 'Run anchor plus follow-up retrieval for complex queries', input: ['topicKey', 'query'] },
+  { name: 'review-memories', description: `Review memory candidates in ${REVIEW_MODE_VALUES.join('/')} mode`, input: ['topicKey'] },
+  { name: 'mark-memory-reviewed', description: 'Mark one memory as explicitly reviewed', input: ['topicKey', 'memoryId'] },
   { name: 'get-memory', description: 'Get one memory by id', input: ['topicKey', 'id'] },
   { name: 'update-memory', description: 'Update one memory', input: ['topicKey', 'id'] },
   { name: 'supersede-memory', description: 'Supersede an old memory with a new or existing replacement', input: ['topicKey', 'oldId'] },
@@ -455,6 +464,38 @@ withTopicOption(
 
 withTopicOption(
   program
+    .command('review')
+    .description('return a small ranked batch of memories worth human review')
+    .option('-l, --limit <number>', 'result limit', parseInteger)
+    .option('-o, --offset <number>', 'result offset', parseInteger)
+    .option('--mode <mode>', `review mode: ${REVIEW_MODE_VALUES.join(' or ')}`)
+    .option('--reason <csv>', `review reasons: ${REVIEW_REASON_VALUES.join(', ')}`)
+    .option('--older-than-days <number>', 'old-review threshold in days', parseInteger)
+    .option('--min-importance <number>', 'minimum importance', parseNumber)
+    .option('--memory-types <csv>', 'comma-separated memory types')
+    .option('--tiers <csv>', `comma-separated tiers: ${MEMORY_TIER_VALUES.join(', ')}`)
+    .option('--status <csv>', 'comma-separated statuses')
+    .option('--include-reviewed', 'include recently reviewed memories'),
+  'topic scope to review'
+)
+  .action(async (options: MemoryCommandOptions) => {
+    printJson({ ok: true, ...await invokeCliTool('review-memories', {
+      topicKey: requireTopicKey(options.topic),
+      limit: options.limit,
+      offset: options.offset,
+      mode: options.mode,
+      reasons: parseCsv(options.reason),
+      olderThanDays: options.olderThanDays,
+      minImportance: options.minImportance,
+      memoryTypes: parseCsv(options.memoryTypes),
+      tiers: parseCsv(options.tiers),
+      status: parseCsv(options.status),
+      includeReviewed: Boolean(options.includeReviewed),
+    }) });
+  });
+
+withTopicOption(
+  program
     .command('get <id>')
   .description('get one memory by id')
   .option('--no-touch', 'do not update access stats'),
@@ -462,6 +503,16 @@ withTopicOption(
 )
   .action(async (id: string, options: MemoryCommandOptions) => {
     printJson({ ok: true, ...await invokeCliTool('get-memory', { topicKey: requireTopicKey(options.topic), id, touch: options.touch !== false }) });
+  });
+
+withTopicOption(
+  program
+    .command('reviewed <id>')
+    .description('mark one memory as explicitly reviewed'),
+  'topic scope to review in'
+)
+  .action(async (memoryId: string, options: MemoryCommandOptions) => {
+    printJson({ ok: true, ...await invokeCliTool('mark-memory-reviewed', { topicKey: requireTopicKey(options.topic), memoryId }) });
   });
 
 withTopicOption(
@@ -912,6 +963,25 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
       minImportance: readNumber(p, 'minImportance'), tiers: readStringArray(p, 'tiers'), touch: readBoolean(p, 'touch'),
     });
   },
+  'review-memories': async (p) => {
+    const topicKey = requireTopicKey(readString(p, 'topicKey', true));
+    return reviewMemories(topicKey, {
+      limit: readNumber(p, 'limit'),
+      offset: readNumber(p, 'offset'),
+      mode: readString(p, 'mode') as 'default' | 'stale' | undefined,
+      reasons: readStringArray(p, 'reasons') as ('never_reviewed' | 'old' | 'low_confidence' | 'high_importance_low_usage')[] | undefined,
+      olderThanDays: readNumber(p, 'olderThanDays'),
+      minImportance: readNumber(p, 'minImportance'),
+      memoryTypes: readStringArray(p, 'memoryTypes'),
+      tiers: readStringArray(p, 'tiers'),
+      status: readStringArray(p, 'status'),
+      includeReviewed: readBoolean(p, 'includeReviewed'),
+    });
+  },
+  'mark-memory-reviewed': async (p) => markMemoryReviewed(
+    requireTopicKey(readString(p, 'topicKey', true)),
+    readString(p, 'memoryId', true) as string,
+  ),
   'get-memory': async (p) => ({
     memory: await getMemory(
       requireTopicKey(readString(p, 'topicKey', true)),

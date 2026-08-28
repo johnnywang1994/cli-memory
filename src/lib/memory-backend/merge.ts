@@ -73,6 +73,7 @@ export async function mergeMemoryRecords(
     source: overrides.source === undefined ? (target.source ?? source.source) : overrides.source,
     validFrom: target.validFrom ?? source.validFrom,
     validTo: target.validTo ?? source.validTo,
+    lastReviewedAt: new Date().toISOString(),
     accessCount: target.accessCount + source.accessCount,
     decay: overrides.decay ?? Math.min(target.decay, source.decay, DEFAULT_DECAY),
     version: Math.max(target.version, source.version) + 1,
@@ -84,7 +85,7 @@ export async function mergeMemoryRecords(
   });
   await table.update({
     where: `id = '${escapeSqlString(target.id)}'`,
-    values: buildMemoryUpdateValues(updated),
+    values: buildMemoryUpdateValues(updated, { lastAccess: target.lastAccess }),
   });
   await table.delete(`id = '${escapeSqlString(source.id)}'`);
   return getMemoryById(target.topicKey, target.id);
