@@ -26,6 +26,7 @@ import {
   updateMemory,
 } from './memory';
 import { deleteDocSource, deleteDocs, indexDocContent, indexDocs, listDocCollections, listDocs, searchDocs } from './docs';
+import { rankCandidates, RERANK_LIMIT } from './reranker';
 
 export const MEMORY_TOOL_SPECS = [
   { name: 'list-topics', description: 'List all topic partitions', input: [] },
@@ -34,6 +35,7 @@ export const MEMORY_TOOL_SPECS = [
   { name: 'list-memories', description: 'List memories under a topic', input: ['topicKey'] },
   { name: 'search-memories', description: 'Search memories under a topic', input: ['topicKey', 'query'] },
   { name: 'retrieve-context', description: 'Run anchor plus follow-up retrieval for complex queries', input: ['topicKey', 'query'] },
+  { name: 'rerank', description: 'Rank up to 12 candidate strings by relevance using the local multilingual model', input: ['query', 'candidates'] },
   { name: 'review-memories', description: `Review memory candidates in ${REVIEW_MODE_VALUES.join('/')} mode`, input: ['topicKey'] },
   { name: 'mark-memory-reviewed', description: 'Mark one memory as explicitly reviewed', input: ['topicKey', 'memoryId'] },
   { name: 'get-memory', description: 'Get one memory by id', input: ['topicKey', 'id'] },
@@ -89,11 +91,21 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
       people: readStringArray(p, 'people'), status: readStringArray(p, 'status'), minImportance: readNumber(p, 'minImportance'),
       touch: readBoolean(p, 'touch'), createdAfter: readString(p, 'createdAfter'), createdBefore: readString(p, 'createdBefore'),
       updatedAfter: readString(p, 'updatedAfter'), updatedBefore: readString(p, 'updatedBefore'), mode: readString(p, 'mode') as 'vector' | 'fts' | 'hybrid' | undefined,
+      rerank: readBoolean(p, 'rerank'),
     });
   },
   'retrieve-context': async (p) => retrieveContext(requireTopicKey(readString(p, 'topicKey', true)), readString(p, 'query', true) as string, {
-    anchorLimit: readNumber(p, 'anchorLimit'), followupLimit: readNumber(p, 'followupLimit'), minImportance: readNumber(p, 'minImportance'), tiers: readStringArray(p, 'tiers'), touch: readBoolean(p, 'touch'),
+    anchorLimit: readNumber(p, 'anchorLimit'), followupLimit: readNumber(p, 'followupLimit'), minImportance: readNumber(p, 'minImportance'), tiers: readStringArray(p, 'tiers'), touch: readBoolean(p, 'touch'), rerank: readBoolean(p, 'rerank'),
   }),
+  'rerank': async (p) => {
+    const query = readString(p, 'query')?.trim();
+    const candidates = readStringArray(p, 'candidates');
+    if (!query) throw new Error('query must not be empty');
+    if (!candidates || candidates.length > RERANK_LIMIT || candidates.some((candidate) => !candidate.trim())) {
+      throw new Error(`candidates must be an array of up to ${RERANK_LIMIT} non-empty strings`);
+    }
+    return rankCandidates(query, candidates);
+  },
   'review-memories': async (p) => reviewMemories(requireTopicKey(readString(p, 'topicKey', true)), {
     limit: readNumber(p, 'limit'), offset: readNumber(p, 'offset'), mode: readString(p, 'mode') as 'default' | 'stale' | undefined,
     reasons: readStringArray(p, 'reasons') as ('never_reviewed' | 'old' | 'low_confidence' | 'high_importance_low_usage')[] | undefined,
@@ -163,7 +175,7 @@ const MEMORY_TOOL_HANDLERS: Record<string, (payload: Record<string, unknown>) =>
     source: readString(p, 'source'), title: readString(p, 'title'), format: readString(p, 'format') as 'text' | 'html' | undefined, replace: readBoolean(p, 'replace'),
   }),
   'search-docs': async (p) => searchDocs(requireTopicKey(readString(p, 'topicKey', true)), readString(p, 'query', true) as string, {
-    limit: readNumber(p, 'limit'), source: readString(p, 'source'), siblings: readNumber(p, 'siblings'), full: readBoolean(p, 'full'),
+    limit: readNumber(p, 'limit'), source: readString(p, 'source'), siblings: readNumber(p, 'siblings'), full: readBoolean(p, 'full'), rerank: readBoolean(p, 'rerank'),
   }),
   'list-docs': async (p) => listDocs(requireTopicKey(readString(p, 'topicKey', true))),
   'list-doc-collections': async () => ({ collections: await listDocCollections() }),

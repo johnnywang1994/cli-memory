@@ -166,6 +166,17 @@ POST /api/topics/health/search
 Document collections are managed separately from memories under `/api/docs`. Each
 collection is scoped by `topicKey` and stored in `~/.config/cli-memory/docs-lancedb`.
 
+Both `/api/topics/:topic/search` and `/api/docs/:topic/search` accept
+`"rerank": true` to enable local multilingual reranking for that request.
+These endpoints and `/api/tools/rerank` use the same pinned
+`hindsight-ai/hs-rerank-1` model through Transformers.js, independent of the
+embedding backend. Search responses include `rerankApplied` (`false` if there
+were fewer than two candidates or the model was unavailable).
+To rank caller-provided candidates,
+post `{"query":"…","candidates":["…","…"]}` to `/api/tools/rerank`.
+The returned `indices` are zero-based and `applied` indicates whether the model
+scored the candidates.
+
 | Method | Route | Purpose |
 |---|---|---|
 | GET | `/api/docs/collections` | All collections with chunk counts |

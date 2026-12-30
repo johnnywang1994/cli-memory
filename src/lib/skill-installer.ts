@@ -23,42 +23,58 @@ export type SkillInstallResult = {
   destination: string;
 };
 
+const BUNDLED_SKILL = path.resolve(__dirname, '../../skills/cli-memory/SKILL.md');
+const REFERENCES = ['memory.md', 'maintenance.md', 'documents.md', 'code-navigation.md'];
+
 export async function installSkill(target: string, options: SkillInstallOptions = {}): Promise<SkillInstallResult> {
   if (!isSkillTarget(target)) {
     throw new Error(`Invalid skill target: ${target}. Expected one of: ${Object.keys(SKILL_TARGET_PATHS).join(', ')}`);
   }
 
   const homeDir = options.homeDir ?? os.homedir();
-  const sourcePath = options.sourcePath ?? path.resolve(__dirname, '../../skills/cli-memory/SKILL.md');
+  const sourcePath = path.resolve(options.sourcePath ?? BUNDLED_SKILL);
   const destination = path.join(homeDir, ...SKILL_TARGET_PATHS[target]);
-  const destinationDirectory = path.dirname(destination);
-  const source = await fs.promises.readFile(sourcePath);
+  const directory = SKILL_TARGET_PATHS[target].slice(0, -1);
+  const references = sourcePath === BUNDLED_SKILL ? REFERENCES.map(file => path.join('references', file)) : [];
+  const files = await Promise.all(references.map(async (file) => ({
+    destination: path.join(path.dirname(destination), file),
+    content: await fs.promises.readFile(path.join(path.dirname(sourcePath), file)),
+  })));
+  files.push({ destination, content: await fs.promises.readFile(sourcePath) });
 
-  await createSafeDirectoryPath(homeDir, SKILL_TARGET_PATHS[target].slice(0, -1));
+  await createSafeDirectoryPath(homeDir, directory);
+  const referencesDirectory = path.join(path.dirname(destination), 'references');
+  if (references.length > 0 && await lstatIfExists(referencesDirectory)) {
+    await createSafeDirectoryPath(homeDir, [...directory, 'references']);
+  }
 
-  const destinationStat = await lstatIfExists(destination);
-  if (destinationStat?.isSymbolicLink()) {
+  // Check the whole bundle before replacing anything; write SKILL.md last.
+  const checked = await Promise.all(files.map(async (file) => ({
+    ...file, ...await checkSkillFile(file.destination, file.content, options.force),
+  })));
+  const changes = checked.filter(file => file.changed);
+  if (changes.length === 0) return { status: 'unchanged', destination };
+
+  if (references.length > 0) await createSafeDirectoryPath(homeDir, [...directory, 'references']);
+  await installBundle(changes);
+  return { status: checked[checked.length - 1].exists ? 'overwritten' : 'installed', destination };
+}
+
+async function checkSkillFile(destination: string, content: Buffer, force?: boolean) {
+  const stat = await lstatIfExists(destination);
+  if (!stat) return { exists: false, changed: true };
+  if (stat.isSymbolicLink()) {
     throw new Error(`Refusing to replace symlink: ${destination}`);
   }
-  if (destinationStat && !destinationStat.isFile()) {
+  if (!stat.isFile()) {
     throw new Error(`Skill destination is not a file: ${destination}`);
   }
-
-  if (!destinationStat) {
-    await fs.promises.writeFile(destination, source, { flag: 'wx' });
-    return { status: 'installed', destination };
-  }
-
   const existing = await fs.promises.readFile(destination);
-  if (existing.equals(source)) {
-    return { status: 'unchanged', destination };
-  }
-  if (!options.force) {
+  const changed = !existing.equals(content);
+  if (changed && !force) {
     throw new Error(`Skill already exists with different content: ${destination}. Use --force to overwrite it.`);
   }
-
-  await atomicReplace(destination, source);
-  return { status: 'overwritten', destination };
+  return { exists: true, changed };
 }
 
 function isSkillTarget(target: string): target is SkillTarget {
@@ -114,17 +130,57 @@ async function lstatIfExists(filePath: string) {
   }
 }
 
-async function atomicReplace(destination: string, content: Buffer) {
-  const temporaryPath = path.join(
-    path.dirname(destination),
-    `.${path.basename(destination)}.${process.pid}.${Date.now()}.tmp`,
-  );
-
+async function installBundle(changes: { destination: string; content: Buffer; exists: boolean }[]) {
+  type StagedFile = { destination: string; staging: string; replacement: string; backup?: string };
+  const staged: StagedFile[] = [];
+  const installed: StagedFile[] = [];
+  const retainedBackups = new Set<string>();
   try {
-    await fs.promises.writeFile(temporaryPath, content, { flag: 'wx' });
-    await fs.promises.rename(temporaryPath, destination);
+    for (const { destination, content, exists } of changes) {
+      const staging = await fs.promises.mkdtemp(path.join(path.dirname(destination), '.cli-memory-skill-'));
+      const replacement = path.join(staging, 'replacement');
+      const backup = exists ? path.join(staging, 'original') : undefined;
+      staged.push({ destination, staging, replacement, backup });
+      await fs.promises.writeFile(replacement, content, { flag: 'wx' });
+      if (backup) await fs.promises.copyFile(destination, backup, fs.constants.COPYFILE_EXCL);
+    }
+
+    for (const file of staged) {
+      if (file.backup) await fs.promises.rename(file.replacement, file.destination);
+      else await publishNewFile(file.replacement, file.destination);
+      installed.push(file);
+    }
   } catch (error) {
-    await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined);
+    for (const file of installed.reverse()) {
+      try {
+        if (file.backup) await fs.promises.rename(file.backup, file.destination);
+        else await fs.promises.unlink(file.destination);
+      } catch {
+        retainedBackups.add(file.staging);
+      }
+    }
+    if (retainedBackups.size > 0) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${message}. Skill rollback incomplete; recovery files are in: ${[...retainedBackups].join(', ')}`);
+    }
     throw error;
+  } finally {
+    await Promise.all(staged.filter(file => !retainedBackups.has(file.staging))
+      .map(file => fs.promises.rm(file.staging, { recursive: true, force: true }).catch(() => undefined)));
+  }
+}
+
+async function publishNewFile(source: string, destination: string) {
+  try {
+    await fs.promises.link(source, destination);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS'
+      && code !== 'EPERM' && code !== 'EMLINK' && code !== 'EXDEV') {
+      throw error;
+    }
+    // Some filesystems do not support hard links. Still refuse to overwrite a
+    // destination that appeared after preflight.
+    await fs.promises.copyFile(source, destination, fs.constants.COPYFILE_EXCL);
   }
 }

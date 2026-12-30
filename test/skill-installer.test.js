@@ -29,6 +29,14 @@ test('installs the bundled skill for every supported target', async (t) => {
       const result = await installSkill(target, { homeDir, sourcePath });
       assert.deepEqual(result, { status: 'installed', destination: destinationFor(homeDir, target) });
       assert.deepEqual(await fs.promises.readFile(result.destination), source);
+      const links = [...source.toString('utf8').matchAll(/\]\((references\/[\w-]+\.md)\)/g)];
+      assert.equal(links.length, 4);
+      for (const [, reference] of links) {
+        assert.deepEqual(
+          await fs.promises.readFile(path.join(path.dirname(result.destination), reference)),
+          await fs.promises.readFile(path.join(path.dirname(sourcePath), reference)),
+        );
+      }
     });
   }
 });
@@ -50,7 +58,7 @@ test('rejects different content without changing it', async (t) => {
   assert.equal(await fs.promises.readFile(destination, 'utf8'), 'custom skill\n');
 });
 
-test('force atomically overwrites only SKILL.md and preserves unrelated files', async (t) => {
+test('force atomically replaces bundled files and preserves unrelated files', async (t) => {
   const homeDir = await temporaryHome(t);
   const destination = destinationFor(homeDir, 'copilot');
   const unrelated = path.join(path.dirname(destination), 'notes.txt');
@@ -62,6 +70,86 @@ test('force atomically overwrites only SKILL.md and preserves unrelated files', 
   assert.equal(result.status, 'overwritten');
   assert.deepEqual(await fs.promises.readFile(destination), await fs.promises.readFile(sourcePath));
   assert.equal(await fs.promises.readFile(unrelated, 'utf8'), 'keep me\n');
+});
+
+test('conflicting references do not partially install the bundle', async (t) => {
+  const homeDir = await temporaryHome(t);
+  const destination = destinationFor(homeDir, 'opencode');
+  const references = path.join(path.dirname(destination), 'references');
+  const customized = path.join(references, 'memory.md');
+  await fs.promises.mkdir(references, { recursive: true });
+  await fs.promises.writeFile(customized, 'custom reference');
+
+  await assert.rejects(installSkill('opencode', { homeDir, sourcePath }), /Use --force/);
+  assert.deepEqual(await fs.promises.readdir(references), ['memory.md']);
+  assert.equal(await fs.promises.readFile(customized, 'utf8'), 'custom reference');
+  await assert.rejects(fs.promises.access(destination));
+});
+
+test('rejects symlinked references without writing the entry point', async (t) => {
+  const homeDir = await temporaryHome(t);
+  const outsideDirectory = await temporaryHome(t);
+  const destination = destinationFor(homeDir, 'opencode');
+  await fs.promises.mkdir(path.dirname(destination), { recursive: true });
+  await fs.promises.symlink(outsideDirectory, path.join(path.dirname(destination), 'references'));
+
+  await assert.rejects(installSkill('opencode', { homeDir, sourcePath, force: true }), /symlink directory/);
+  assert.deepEqual(await fs.promises.readdir(outsideDirectory), []);
+  await assert.rejects(fs.promises.access(destination));
+});
+
+for (const operation of ['mkdtemp', 'rename']) {
+  test(`failed ${operation} leaves the previously installed skill bundle intact`, async (t) => {
+    const homeDir = await temporaryHome(t);
+    const destination = destinationFor(homeDir, 'opencode');
+    const directory = path.dirname(destination);
+    const references = path.join(directory, 'references');
+    const customized = path.join(references, 'memory.md');
+    await fs.promises.mkdir(references, { recursive: true });
+    await fs.promises.writeFile(destination, 'old entry point');
+    await fs.promises.writeFile(customized, 'customized reference');
+    const original = fs.promises[operation];
+    t.mock.method(fs.promises, operation, async (...args) => {
+      const isEntryPoint = operation === 'rename'
+        ? args[1] === destination
+        : args[0] === path.join(directory, '.cli-memory-skill-');
+      if (isEntryPoint) throw new Error('simulated entry point write failure');
+      return original(...args);
+    });
+
+    await assert.rejects(installSkill('opencode', { homeDir, sourcePath, force: true }), /simulated entry point write failure/);
+    assert.equal(await fs.promises.readFile(destination, 'utf8'), 'old entry point');
+    assert.equal(await fs.promises.readFile(customized, 'utf8'), 'customized reference');
+    assert.deepEqual(await fs.promises.readdir(references), ['memory.md']);
+  });
+}
+
+test('installs and upgrades on filesystems without hard links', async (t) => {
+  const homeDir = await temporaryHome(t);
+  t.mock.method(fs.promises, 'link', async () => {
+    throw Object.assign(new Error('hard links are not supported'), { code: 'ENOTSUP' });
+  });
+  const result = await installSkill('opencode', { homeDir, sourcePath });
+  assert.equal(result.status, 'installed');
+  const reference = path.join(path.dirname(result.destination), 'references', 'memory.md');
+  await fs.promises.writeFile(reference, 'old reference');
+  assert.equal((await installSkill('opencode', { homeDir, sourcePath, force: true })).status, 'overwritten');
+  assert.deepEqual(await fs.promises.readFile(reference), await fs.promises.readFile(path.join(path.dirname(sourcePath), 'references', 'memory.md')));
+});
+
+test('copy fallback preserves a destination created after preflight', async (t) => {
+  const homeDir = await temporaryHome(t);
+  const destination = destinationFor(homeDir, 'opencode');
+  const references = path.join(path.dirname(destination), 'references');
+  t.mock.method(fs.promises, 'link', async (_source, target) => {
+    if (target === destination) {
+      await fs.promises.writeFile(target, 'new user skill', { flag: 'wx' });
+    }
+    throw Object.assign(new Error('hard links are not supported'), { code: 'ENOTSUP' });
+  });
+  await assert.rejects(installSkill('opencode', { homeDir, sourcePath }), { code: 'EEXIST' });
+  assert.equal(await fs.promises.readFile(destination, 'utf8'), 'new user skill');
+  assert.deepEqual(await fs.promises.readdir(references), []);
 });
 
 test('rejects a symlink destination directory even with force', async (t) => {

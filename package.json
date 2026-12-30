@@ -8,6 +8,7 @@
   "main": "./bin/lib/memory.js",
   "files": [
     "bin",
+    "runtime/read-ranges",
     "web/dist",
     "docs",
     "skills",

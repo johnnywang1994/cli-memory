@@ -274,8 +274,10 @@ export function createServer(options: ServerOptions = {}) {
     if (!query) invalid('query is required');
     const limit = req.body?.limit ?? 20;
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be an integer from 1 to 100');
+    const rerank = validateBoolean(req.body?.rerank, 'rerank');
     const result = await service.searchMemories(req.params.topic, query, {
       limit, touch: false,
+      ...(rerank === undefined ? {} : { rerank }),
       status: validateStringArray(req.body?.status, 'status'),
       tiers: validateStringArray(req.body?.tiers, 'tiers'),
       createdAfter: req.body?.createdAfter,
@@ -412,7 +414,8 @@ export function createServer(options: ServerOptions = {}) {
     const source = validateString(req.body?.source, 'source', { nonempty: true }) ?? undefined;
     const siblings = validateNumber(req.body?.siblings, 'siblings', 0, 10, true);
     const full = validateBoolean(req.body?.full, 'full');
-    res.json(ok(await docs.searchDocs(req.params.topic, query, { limit, source, siblings, full })));
+    const rerank = validateBoolean(req.body?.rerank, 'rerank');
+    res.json(ok(await docs.searchDocs(req.params.topic, query, { limit, source, siblings, full, ...(rerank === undefined ? {} : { rerank }) })));
   }));
   app.post('/api/docs/:topic/index', asyncRoute(async (req, res) => {
     const paths = validateStringArray(req.body?.paths, 'paths');

@@ -107,6 +107,84 @@ On first run, the default model is downloaded locally and reused from cache.
 
 Legacy Ollama compatibility still works: set `EMBEDDING_BACKEND=ollama` or use legacy `OLLAMA_*` variables.
 
+## Optional local reranking
+
+```bash
+cli-memory search "Local cache eviction rules" --topic cache-demo --rerank
+cli-memory retrieve-context "Local cache eviction rules" --topic cache-demo --rerank --no-touch
+cli-memory doc search "Local cache eviction rules" --topic cache-demo --rerank
+cli-memory rerank '{"query":"cache expiry","candidates":["group settings by section","remove expired cache entries"]}'
+```
+
+All reranking uses a [fixed revision of Hindsight hs-rerank-1](https://huggingface.co/hindsight-ai/hs-rerank-1/tree/6bc7caf42bfcd5873ed76309cd0785cb1f550f51)
+(MIT, multilingual) to rescore up to 12 candidates. Transformers.js scores
+them locally, even when Ollama is configured for embeddings. The first
+reranking request with at least two candidates downloads the model to
+`EMBEDDING_CACHE_DIR`; a complete cache works offline. If the model is
+unavailable, the original order is kept. Reranking is off by default and
+requires no reindex.
+
+For callers with their own candidates,
+`cli-memory rerank --stdin` accepts the same JSON payload and returns zero-based
+`indices` in ranked order and an `applied` flag. This command runs in the CLI
+process. Machine-call searches accept `rerank: true`; `search-memories` and
+`search-docs` report `rerankApplied` when requested. If an older daemon is
+running, restart it after upgrading to use reranking through the daemon.
+
+## Code navigation
+
+### `code locate`: find source ranges
+
+For code navigation, run this from the target checkout:
+
+```bash
+cli-memory code locate "Where are default and user settings merged?" --keywords "merge default user settings" --path src
+```
+
+This command combines `cx` symbols with `rg` text matches and reranks the
+shortlist locally. Its grouped text shows ranked locations and match anchors,
+without source bodies. Copy or narrow file headers such as
+`src/settings.ts:42-68,120` for [`code read`](#code-read-read-known-source-ranges).
+Use repeatable
+`--literal` for case-insensitive exact text and `--no-rg` for a `cx`-only run.
+`--format text` is accepted; code location no longer outputs JSON. If the model
+cannot rerank, the command keeps the initial candidate order.
+
+If a required tool is missing, `code locate` shows platform-specific guidance
+instead of installing anything. Install `rg` via `brew install ripgrep`,
+`sudo apt install ripgrep` on Ubuntu/WSL, or `winget install BurntSushi.ripgrep.MSVC`
+on Windows. The [upstream `cx` installers](https://github.com/ind-igo/cx#install) are:
+
+| Environment | Install `cx` |
+|---|---|
+| macOS | `brew tap ind-igo/cx && brew install cx` |
+| Windows (PowerShell) | `irm https://raw.githubusercontent.com/ind-igo/cx/master/install.ps1 \| iex` |
+| Ubuntu/Linux, including Ubuntu on WSL | `curl -fsSL https://raw.githubusercontent.com/ind-igo/cx/master/install.sh \| sh` |
+
+If you already have Rust, you can also use `cargo install cx-cli`. On WSL,
+install `cx` inside the Linux distribution where you run `cli-memory`; a native
+Windows installation is separate. Open a new PowerShell window after the
+Windows installer updates `PATH`. Check with `cx --version`, then install any
+project grammars you need (for example, `cx lang add typescript`).
+
+### `code read`: read known source ranges
+
+If you already know the paths and line numbers, skip `code locate`. Use commas
+for ranges in one file and newlines between files:
+
+```sh
+cli-memory code read 'src/settings.ts:42-68,120
+src/cache.ts:70-95'
+```
+
+`code read` uses the bundled checkout-confined reader. It requires Bun on a
+supported macOS or Linux kernel and does not require `cx`, `rg`, or an OpenCode
+plugin. It reads up to eight requested ranges per call, with a shared
+24 KiB default budget and 48 KiB maximum. Use `--max-bytes` to set a different
+budget for a call. Output preserves original line numbers and reports omitted
+ranges. If Bun is unavailable, use your usual file-reading tool for the same
+line ranges.
+
 ## Daemon mode
 
 Any running `cli-memory serve` process can be reused by later tool-backed CLI commands. `serve --daemon` is just the background form, so it is more convenient when an agent or script calls `cli-memory` repeatedly.

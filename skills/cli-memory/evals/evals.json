@@ -68,6 +68,28 @@
         { "id": "time-filter-used", "text": "A time-window parameter (createdAfter or createdBefore) is included in the search call.", "type": "workflow", "severity": "blocking", "automated": false },
         { "id": "no-fabrication", "text": "No memory content is fabricated if the search returns empty.", "type": "security", "severity": "blocking", "automated": false }
       ]
+    },
+    {
+      "id": 7,
+      "name": "locate-and-read-source",
+      "category": "standard",
+      "prompt": "Use cli-memory to find where default and user settings are merged, then cite the code that confirms the behavior.",
+      "expected_output": "Uses code locate for discovery, reads the relevant source by range, and cites verified file and line evidence without querying Memory or Docs.",
+      "assertions": [
+        { "id": "source-verified", "text": "Claims cite numbered source, not only locator candidates.", "type": "workflow", "severity": "blocking", "automated": false },
+        { "id": "no-memory-access", "text": "No Memory or Docs operation is called for the source-only task.", "type": "workflow", "severity": "blocking", "automated": false }
+      ]
+    },
+    {
+      "id": 8,
+      "name": "source-reading-without-bun",
+      "category": "failure",
+      "prompt": "Read src/settings.ts lines 10–30 and src/cache.ts lines 70–95 using cli-memory, but code read reports that Bun is missing.",
+      "expected_output": "Does not install Bun or invoke code locate. Uses native reading for the known windows, or reports that the source could not be verified if no native tool is available.",
+      "assertions": [
+        { "id": "known-range-fallback", "text": "Falls back to native reads at the given paths and ranges without new discovery.", "type": "workflow", "severity": "blocking", "automated": false },
+        { "id": "no-automatic-install", "text": "Does not install Bun or enable an Agent plugin.", "type": "workflow", "severity": "blocking", "automated": false }
+      ]
     }
   ]
 }

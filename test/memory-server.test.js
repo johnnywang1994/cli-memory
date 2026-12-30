@@ -153,6 +153,33 @@ test('embedding endpoints expose runtime and status', async (t) => {
   assert.equal((await status.json()).data.state, 'ready');
 });
 
+test('memory and document search forward the optional reranking flag', async (t) => {
+  const memorySearch = service().searchMemories;
+  const docSearch = docsService().searchDocs;
+  const base = await withServer(t, {
+    service: service({
+      searchMemories: async (topic, query, options) => ({
+        ...await memorySearch(topic, query, options), rerankApplied: options.rerank === true,
+      }),
+    }),
+    docsService: docsService({
+      searchDocs: async (topic, query, options) => ({
+        ...await docSearch(topic, query, options), rerankApplied: options.rerank === true,
+      }),
+    }),
+    apiOnly: true,
+  });
+  for (const route of ['topics', 'docs']) {
+    const response = await fetch(`${base}/api/${route}/project/search`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'cache', rerank: true }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).data.rerankApplied, true);
+  }
+});
+
 test('list responses preserve vector compatibility metadata', async (t) => {
   const base = await withServer(t, { service: service(), apiOnly: true });
   const response = await fetch(`${base}/api/topics/project/memories`);

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -59,6 +60,7 @@ import {
   searchDocs,
 } from './lib/docs';
 import { invokeTool as invokeSharedTool } from './lib/tool-registry';
+import { formatCodeLocations, locateCode } from './lib/code-locator';
 
 type MemoryCommandOptions = {
   topic?: string;
@@ -80,6 +82,7 @@ type MemoryCommandOptions = {
   output?: string;
   mode?: 'merge' | 'replace' | 'default' | 'stale' | 'all';
   searchMode?: 'vector' | 'fts' | 'hybrid';
+  rerank?: boolean;
   regenerateIds?: boolean;
   allowLowImportance?: boolean;
   skipSimilar?: number;
@@ -127,6 +130,7 @@ const MEMORY_TOOL_SPECS = [
   { name: 'list-memories', description: 'List memories under a topic', input: ['topicKey'] },
   { name: 'search-memories', description: 'Search memories under a topic', input: ['topicKey', 'query'] },
   { name: 'retrieve-context', description: 'Run anchor plus follow-up retrieval for complex queries', input: ['topicKey', 'query'] },
+  { name: 'rerank', description: 'Rank up to 12 candidate strings by relevance using the local multilingual model', input: ['query', 'candidates'] },
   { name: 'review-memories', description: `Review memory candidates in ${REVIEW_MODE_VALUES.join('/')} mode`, input: ['topicKey'] },
   { name: 'mark-memory-reviewed', description: 'Mark one memory as explicitly reviewed', input: ['topicKey', 'memoryId'] },
   { name: 'get-memory', description: 'Get one memory by id', input: ['topicKey', 'id'] },
@@ -370,6 +374,77 @@ program
     printJson({ ok: true, tool: toolName, ...result });
   });
 
+program
+  .command('rerank [input]')
+  .description('rank supplied candidates locally from a JSON payload')
+  .option('-f, --file <path>', 'read JSON payload from file')
+  .option('--stdin', 'read JSON payload from stdin')
+  .action(async (input: string | undefined, options: MemoryCommandOptions) => {
+    const rawInput = await resolveJsonInput(input, options, '{}');
+    const payload = parseJsonObject(rawInput, 'rerank payload');
+    printJson({ ok: true, ...await callMemoryTool('rerank', payload) });
+  });
+
+let codeCommandUsesTextErrors = false;
+const code = program
+  .command('code')
+  .description('locate or read code in the current checkout')
+  .exitOverride(error => {
+    codeCommandUsesTextErrors = true;
+    throw error;
+  })
+  .hook('preAction', () => { codeCommandUsesTextErrors = true; });
+
+code
+  .command('locate <query>')
+  .description('find and locally rerank implementation locations with cx and ripgrep')
+  .allowExcessArguments(false)
+  .option('--keywords <words>', 'likely code identifiers, separated by spaces')
+  .option('--literal <text>', 'search exact text ignoring case (repeatable)', (text: string, literals: string[]) => [...literals, text], [])
+  .option('--path <path>', 'limit results to a file or directory in the checkout', '.')
+  .option('--no-rg', 'use cx alone when this environment cannot run rg')
+  .option('--format <format>', 'grouped text only', 'text')
+  .option('-l, --limit <number>', 'maximum locations to return (1–12)', '3')
+  .action(async (query: string, options: {
+    keywords?: string; literal: string[]; path: string; rg: boolean; format: string; limit: string;
+  }) => {
+    const args = process.argv.slice(4);
+    const valueOptions = new Set(['--keywords', '--literal', '--path', '--format', '--limit', '-l']);
+    for (const [index, arg] of args.entries()) {
+      if (arg === '--') break;
+      if (valueOptions.has(arg) && args[index + 1]?.startsWith('-')) {
+        throw new Error(`Use ${arg}=VALUE when VALUE starts with a dash.`);
+      }
+    }
+    if (!query.trim()) throw new Error('query must not be empty');
+    if (options.format !== 'text') throw new Error('format must be text');
+    if (!/^[0-9]+$/.test(options.limit)) throw new Error('limit must be an integer from 1 to 12');
+    const result = await locateCode(query, options.keywords ?? '', options.path, Number(options.limit), {
+      literals: options.literal,
+      useRg: options.rg,
+    });
+    process.stdout.write(`${formatCodeLocations(result)}\n`);
+  });
+
+code
+  .command('read <expression>')
+  .description('read known source ranges as numbered text (requires Bun on supported macOS or Linux)')
+  .allowExcessArguments(false)
+  .option('--max-bytes <number>', 'shared output budget in bytes (default 24576; maximum 49152)')
+  .action(async (expression: string, options: { maxBytes?: string }) => {
+    // Bun consumes the delimiter immediately after the script.
+    const args = [path.resolve(__dirname, '../runtime/read-ranges/cli.mjs'), '--'];
+    if (options.maxBytes !== undefined) args.push('--max-bytes', options.maxBytes);
+    args.push('--', expression);
+    process.exitCode = await new Promise<number>((resolve, reject) => {
+      const child = spawn('bun', args, { stdio: 'inherit' });
+      child.once('error', (error: NodeJS.ErrnoException) => {
+        reject(error.code === 'ENOENT' ? new Error('Bun was not found on PATH. Install Bun to use code read.') : error);
+      });
+      child.once('close', code => resolve(code ?? 1));
+    });
+  });
+
 withTopicOption(
   program
     .command('list')
@@ -414,6 +489,7 @@ withTopicOption(
   .description('search memories in a topic')
   .option('-l, --limit <number>', 'result limit', parseInteger)
   .option('--search-mode <mode>', 'search mode: vector, fts, or hybrid')
+  .option('--rerank', 'apply local multilingual reranking')
   .option('--memory-types <csv>', 'comma-separated memory types')
   .option('--tiers <csv>', `comma-separated tiers: ${MEMORY_TIER_VALUES.join(', ')}`)
   .option('--tags <csv>', 'comma-separated tags')
@@ -444,6 +520,7 @@ withTopicOption(
       updatedBefore: options.updatedBefore,
       touch: options.touch !== false,
       mode: options.searchMode,
+      rerank: options.rerank,
     }) });
   });
 
@@ -455,11 +532,12 @@ withTopicOption(
     .option('--followup-limit <number>', 'follow-up result limit per memory type', parseInteger)
     .option('--min-importance <number>', 'minimum importance', parseNumber)
     .option('--tiers <csv>', `comma-separated tiers: ${MEMORY_TIER_VALUES.join(', ')}`)
+    .option('--rerank', 'apply local multilingual reranking')
     .option('--no-touch', 'do not update access stats for anchor retrieval'),
   'topic scope to retrieve from'
 )
   .action(async (query: string, options: MemoryCommandOptions & { anchorLimit?: number; followupLimit?: number }) => {
-    printJson({ ok: true, ...await invokeCliTool('retrieve-context', { topicKey: requireTopicKey(options.topic), query, anchorLimit: options.anchorLimit, followupLimit: options.followupLimit, minImportance: options.minImportance, tiers: parseCsv(options.tiers), touch: options.touch !== false }) });
+    printJson({ ok: true, ...await invokeCliTool('retrieve-context', { topicKey: requireTopicKey(options.topic), query, anchorLimit: options.anchorLimit, followupLimit: options.followupLimit, minImportance: options.minImportance, tiers: parseCsv(options.tiers), touch: options.touch !== false, rerank: options.rerank }) });
   });
 
 withTopicOption(
@@ -717,8 +795,9 @@ docCommand
   .option('--source <text>', 'only chunks whose source path contains this text')
   .option('--siblings <number>', 'include N sibling chunks on each side of matched chunks', parseInteger)
   .option('--full', 'expand matched sources to their full indexed contents')
+  .option('--rerank', 'apply local multilingual reranking')
   .action(async (query: string, options: MemoryCommandOptions) => {
-    printJson({ ok: true, ...await invokeCliTool('search-docs', { topicKey: requireTopicKey(options.topic), query, limit: options.limit, source: options.source, siblings: options.siblings, full: options.full }) });
+    printJson({ ok: true, ...await invokeCliTool('search-docs', { topicKey: requireTopicKey(options.topic), query, limit: options.limit, source: options.source, siblings: options.siblings, full: options.full, rerank: options.rerank }) });
   });
 
 docCommand
@@ -771,6 +850,11 @@ program.parseAsync(process.argv).catch((error: unknown) => {
     return;
   }
   const message = error instanceof Error ? error.message : String(error);
+  if (codeCommandUsesTextErrors) {
+    process.stderr.write(`Error: ${message}\n`);
+    process.exitCode = 1;
+    return;
+  }
   const code = error instanceof CommanderError
     ? undefined
     : typeof error === 'object' && error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'

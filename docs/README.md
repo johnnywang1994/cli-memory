@@ -36,12 +36,17 @@ settings override user defaults. Existing shell variables always win.
 - `MEMORY_LANCEDB_URI`: LanceDB directory; defaults to `~/.config/cli-memory/memory-lancedb`.
 - `EMBEDDING_MODEL`: defaults to `onnx-community/embeddinggemma-300m-ONNX`.
 - `EMBEDDING_MODEL_REVISION`: optional pinned Hugging Face revision; otherwise resolved automatically.
-- `EMBEDDING_CACHE_DIR`: defaults to `~/.cache/cli-memory/models`.
+- `EMBEDDING_CACHE_DIR`: local cache for Transformers.js models, including the optional reranker. Defaults to `~/.cache/cli-memory/models`.
 - `MEMORY_API_KEY`: when set, REST requests require `Authorization: Bearer <key>`.
 
 `cli-memory` uses the built-in local Transformers runtime by default. If
 `EMBEDDING_BACKEND=ollama` is set, or if legacy `OLLAMA_*` variables are
 present, the embedding backend switches to the local Ollama compatibility path.
+
+Reranking uses the same pinned `hindsight-ai/hs-rerank-1` model for Memory,
+Docs, and caller-provided candidates. Embedding backend settings only affect
+embeddings. See [optional local reranking](../README.md#optional-local-reranking)
+for examples and cache behavior.
 
 Embedding text formatting is provider-managed. The default EmbeddingGemma model
 uses its retrieval prompts automatically, while non-EmbeddingGemma models keep
@@ -92,7 +97,13 @@ cli-memory skill install <opencode|claude|codex|copilot>
 | `codex` | `~/.codex/skills/cli-memory/SKILL.md` |
 | `copilot` | `~/.copilot/skills/cli-memory/SKILL.md` |
 
-The installer creates missing parent directories and returns JSON with `installed`, `unchanged`, or `overwritten` status. It leaves an existing different `SKILL.md` unchanged unless `--force` is supplied; forced replacement is atomic and preserves other files in the skill directory. Symlink destinations are always rejected. Restart the target agent after installation so it reloads the skill.
+The installer copies `SKILL.md` and its bundled `references/` pages, and returns
+JSON with `installed`, `unchanged`, or `overwritten` status. If any bundled file
+already exists with different content, the installer leaves the bundle unchanged
+unless `--force` is supplied. The installer stages all changes before replacement
+and restores files already changed if a replacement fails. Unrelated files are
+preserved, and symlink destinations are rejected. Reload the target agent
+after installation so it reads the updated skill.
 
 ### Agent workflow
 

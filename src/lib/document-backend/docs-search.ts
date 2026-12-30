@@ -1,4 +1,5 @@
 import { buildQueryEmbeddingText, embed, getActiveEmbeddingDimension } from '../memory-backend/embedding';
+import { RERANK_LIMIT, rerankResults } from '../reranker';
 import { DOC_CHUNK_COLUMNS, escapeSqlString, getDocsVectorDimension, getReadyDocsTable, toDocChunkRecord, type DocChunkRecord } from './docs-db';
 
 export type DocSourceMatch = {
@@ -17,6 +18,7 @@ export type SearchDocsResult = {
   sourceTotal: number;
   siblings: number;
   full: boolean;
+  rerankApplied?: boolean;
   chunks: DocChunkRecord[];
   sources: DocSourceMatch[];
 };
@@ -26,6 +28,7 @@ export type SearchDocsOptions = {
   source?: string;
   siblings?: number;
   full?: boolean;
+  rerank?: boolean;
 };
 
 export async function searchDocs(topicKey: string, query: string, options: SearchDocsOptions = {}): Promise<SearchDocsResult> {
@@ -37,7 +40,7 @@ export async function searchDocs(topicKey: string, query: string, options: Searc
 
   const table = await getReadyDocsTable(normalizedTopicKey);
   if (!table) {
-    return { topicKey: normalizedTopicKey, query: normalizedQuery, total: 0, sourceTotal: 0, siblings: clampSiblings(options.siblings), full: options.full === true, chunks: [], sources: [] };
+    return { topicKey: normalizedTopicKey, query: normalizedQuery, total: 0, sourceTotal: 0, siblings: clampSiblings(options.siblings), full: options.full === true, ...(options.rerank ? { rerankApplied: false } : {}), chunks: [], sources: [] };
   }
 
   const limit = Math.max(1, Math.floor(options.limit ?? 10));
@@ -70,10 +73,12 @@ export async function searchDocs(topicKey: string, query: string, options: Searc
     return rows.filter((row) => String(row.source ?? '').toLowerCase().includes(needle));
   };
 
-  const chunks = mergeChunks(sourceFiltered(vectorRows), sourceFiltered(ftsRows), limit);
+  const ranked = mergeChunks(sourceFiltered(vectorRows), sourceFiltered(ftsRows), options.rerank ? Math.max(limit, RERANK_LIMIT) : limit);
+  const reranked = options.rerank ? await rerankResults(normalizedQuery, ranked, ({ text }) => text) : undefined;
+  const chunks = reranked ? reranked.results.slice(0, limit) : ranked;
   const sources = await assembleSources(table, chunks, { siblings, full });
 
-  return { topicKey: normalizedTopicKey, query: normalizedQuery, total: chunks.length, sourceTotal: sources.length, siblings, full, chunks, sources };
+  return { topicKey: normalizedTopicKey, query: normalizedQuery, total: chunks.length, sourceTotal: sources.length, siblings, full, ...(reranked ? { rerankApplied: reranked.rerankApplied } : {}), chunks, sources };
 }
 
 function mergeChunks(vectorRows: Record<string, unknown>[], ftsRows: Record<string, unknown>[], limit: number): DocChunkRecord[] {

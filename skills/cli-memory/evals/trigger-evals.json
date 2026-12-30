@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "skill_name": "cli-memory",
-  "description_version": 2,
+  "description_version": 4,
   "queries": [
     { "id": 1, "query": "What deployment approach did we choose for this project last month?", "should_trigger": true, "category": "implicit-positive", "reason": "Prior durable project context may determine the answer." },
     { "id": 2, "query": "Please remember that I always want concise pull request summaries.", "should_trigger": true, "category": "clear-positive", "reason": "This is a durable user preference suitable for topic-scoped memory." },
@@ -19,6 +19,10 @@
     { "id": 14, "query": "Explain how vector databases work.", "should_trigger": false, "category": "adjacent-negative", "reason": "This is a conceptual explanation rather than use of durable agent memory." },
     { "id": 15, "query": "What did we agree on during last week's standup?", "should_trigger": true, "category": "implicit-positive", "reason": "Requires time-window retrieval of durable prior decisions." },
     { "id": 16, "query": "Show me health memories from the past two weeks.", "should_trigger": true, "category": "variant-positive", "reason": "Explicit time-window query against a known topic." },
-    { "id": 17, "query": "What is today's date?", "should_trigger": false, "category": "simple-negative", "reason": "Trivial stateless request that does not need durable memory." }
+    { "id": 17, "query": "What is today's date?", "should_trigger": false, "category": "simple-negative", "reason": "Trivial stateless request that does not need durable memory." },
+    { "id": 18, "query": "Use cli-memory code locate to find where default and user settings are merged.", "should_trigger": true, "category": "clear-positive", "reason": "Explicitly requests the code navigation workflow." },
+    { "id": 19, "query": "Use cx to find references to the known mergeSettings symbol.", "should_trigger": false, "category": "adjacent-negative", "reason": "Direct cx lookup needs neither durable memory nor cli-memory code locate." },
+    { "id": 20, "query": "Use cli-memory to read src/settings.ts lines 10–30 and src/cache.ts lines 70–95 together.", "should_trigger": true, "category": "clear-positive", "reason": "Explicitly requests cli-memory batch source reading." },
+    { "id": 21, "query": "Use OpenCode's native read to show lines 10–30 of src/settings.ts.", "should_trigger": false, "category": "adjacent-negative", "reason": "The user explicitly selected native read and does not need cli-memory." }
   ]
 }

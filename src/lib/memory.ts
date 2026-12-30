@@ -23,6 +23,7 @@ import { ACTIVE_MEMORY_STATUS, LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUE
 export { ACTIVE_MEMORY_STATUS, LONG_TERM_IMPORTANCE_THRESHOLD, MEMORY_TIER_VALUES, MEMORY_TYPE_VALUES, SUPERSEDED_MEMORY_STATUS };
 import { buildSearchableText, normalizeImportance, normalizeTags, requireTrimmed } from './memory-backend/utils';
 import { extractConversationCandidates } from './memory-extraction';
+import { RERANK_LIMIT, rerankResults } from './reranker';
 
 // ---------------------------------------------------------------------------
 // Types (moved from memory-contract.ts)
@@ -66,6 +67,7 @@ export type MemoryFilter = {
   offset?: number;
   touch?: boolean;
   mode?: 'vector' | 'fts' | 'hybrid';
+  rerank?: boolean;
 };
 
 export type MergeMemoryInput = {
@@ -185,6 +187,7 @@ export type RetrieveContextInput = {
   minImportance?: number;
   tiers?: string[];
   touch?: boolean;
+  rerank?: boolean;
 };
 
 export const REVIEW_MODE_VALUES = ['default', 'stale'] as const;
@@ -662,6 +665,7 @@ export async function searchMemories(topicKey: string, queryText: string, filter
       vectorCandidates: 0,
       ftsCandidates: 0,
       total: 0,
+      ...(filter.rerank ? { rerankApplied: false } : {}),
       memories: [] as MemoryRecord[],
     };
   }
@@ -705,7 +709,12 @@ export async function searchMemories(topicKey: string, queryText: string, filter
         })(),
   ]);
 
-  const memories = rerankSearchResults(vectorRows, ftsRows, searchFilter.limit ?? 10);
+  const limit = searchFilter.limit ?? 10;
+  const ranked = rerankSearchResults(vectorRows, ftsRows, filter.rerank ? Math.max(limit, RERANK_LIMIT) : limit);
+  const reranked = filter.rerank
+    ? await rerankResults(queryValue, ranked, ({ summary, content }) => `${summary}\n${content}`)
+    : undefined;
+  const memories = reranked ? reranked.results.slice(0, limit) : ranked;
   if (searchFilter.touch && memories.length > 0) {
     await touchMemoryRecords(table, memories);
     memories.forEach((memory) => {
@@ -722,6 +731,7 @@ export async function searchMemories(topicKey: string, queryText: string, filter
     vectorCandidates: vectorRows.length,
     ftsCandidates: ftsRows.length,
     total: memories.length,
+    ...(reranked ? { rerankApplied: reranked.rerankApplied } : {}),
     ...compatibilityMetadata,
     memories,
   };
@@ -1493,6 +1503,7 @@ export async function retrieveContext(topicKey: string, query: string, input: Re
     tiers: input.tiers,
     touch: input.touch ?? true,
     mode: 'hybrid',
+    rerank: input.rerank,
   }, anchorLimit);
 
   const anchorTags = [...new Set(anchors.flatMap((memory) => memory.tags))].slice(0, 6);
@@ -1506,6 +1517,7 @@ export async function retrieveContext(topicKey: string, query: string, input: Re
       tiers: input.tiers,
       touch: false,
       mode: 'hybrid',
+      rerank: input.rerank,
       memoryTypes: [memoryType],
       tags: anchorTags.length > 0 ? anchorTags : undefined,
       people: anchorPeople.length > 0 ? anchorPeople : undefined,
