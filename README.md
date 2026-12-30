@@ -127,11 +127,30 @@ requires no reindex.
 For callers with their own candidates,
 `cli-memory rerank --stdin` accepts the same JSON payload and returns zero-based
 `indices` in ranked order and an `applied` flag. This command runs in the CLI
-process. Machine-call searches accept `rerank: true`; `search-memories` and
-`search-docs` report `rerankApplied` when requested. If an older daemon is
+process. Machine-call searches accept `rerank: true`; `search-memories`,
+`retrieve-context`, and `search-docs` report `rerankApplied` when requested.
+If an older daemon is
 running, restart it after upgrading to use reranking through the daemon.
 
 ## Code navigation
+
+`code locate` and `code read` split code exploration into two steps to reduce
+the context an agent needs to load:
+
+- `code locate` narrows the search with structured `cx` symbol hits and `rg`
+  text matches, filters common noise (tests, docs, generated files,
+  declarations, minified files, lockfiles, and oversized files), reranks the
+  shortlist locally, and prints compact `path:start-end` hints **without source
+  bodies**.
+- `code read` then fetches only the selected ranges as numbered source under a
+  shared output budget, so the agent verifies exact lines instead of reading
+  whole files.
+
+This keeps the agent's context focused, avoids repeated broad file reads, and
+makes citations line-verifiable. Both steps run locally on the target checkout;
+`code read` is checkout-confined and does not require `cx`, `rg`, or an
+editor/agent plugin. If local reranking is unavailable, `code locate` keeps its
+deterministic candidate order instead of failing.
 
 ### `code locate`: find source ranges
 
@@ -147,6 +166,11 @@ without source bodies. Copy or narrow file headers such as
 `src/settings.ts:42-68,120` for [`code read`](#code-read-read-known-source-ranges).
 Use repeatable
 `--literal` for case-insensitive exact text and `--no-rg` for a `cx`-only run.
+By default, the locator skips tests, docs, generated and build output,
+dependency directories, declaration files (`*.d.ts`), minified bundles,
+lockfiles, and files larger than 256 KiB. Use `--include-declarations` to
+include declaration files, `--include-tests` to include test files and
+test directories, or pass an excluded file explicitly to `--path`.
 `--format text` is accepted; code location no longer outputs JSON. If the model
 cannot rerank, the command keeps the initial candidate order.
 

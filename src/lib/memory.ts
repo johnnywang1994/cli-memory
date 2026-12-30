@@ -1498,13 +1498,28 @@ export async function retrieveContext(topicKey: string, query: string, input: Re
   const normalizedTopicKey = requireTopicKey(topicKey);
   const anchorLimit = input.anchorLimit ?? 3;
   const followupLimit = input.followupLimit ?? 3;
-  const anchors = await searchMemoriesWithTierPreference(normalizedTopicKey, query, {
+  const shouldRerank = input.rerank === true;
+  const anchorCandidates = await searchMemoriesWithTierPreference(normalizedTopicKey, query, {
     minImportance: input.minImportance,
     tiers: input.tiers,
-    touch: input.touch ?? true,
+    touch: false,
     mode: 'hybrid',
-    rerank: input.rerank,
-  }, anchorLimit);
+    rerank: false,
+  }, shouldRerank ? Math.max(anchorLimit, RERANK_LIMIT) : anchorLimit);
+  const anchorRerank = shouldRerank
+    ? await rerankResults(query, anchorCandidates, ({ summary, content }) => `${summary}\n${content}`)
+    : { results: anchorCandidates, rerankApplied: false };
+  const anchors = anchorRerank.results.slice(0, anchorLimit);
+  if ((input.touch ?? true) && anchors.length > 0) {
+    const table = await getReadyTopicTable(normalizedTopicKey);
+    if (table) {
+      await touchMemoryRecords(table, anchors);
+      anchors.forEach((memory) => {
+        memory.lastAccess = new Date().toISOString();
+        memory.accessCount += 1;
+      });
+    }
+  }
 
   const anchorTags = [...new Set(anchors.flatMap((memory) => memory.tags))].slice(0, 6);
   const anchorPeople = [...new Set(anchors.flatMap((memory) => memory.people))].slice(0, 6);
@@ -1517,7 +1532,9 @@ export async function retrieveContext(topicKey: string, query: string, input: Re
       tiers: input.tiers,
       touch: false,
       mode: 'hybrid',
-      rerank: input.rerank,
+      // Reranking is applied once to the anchor candidate pool; follow-up
+      // expansions stay in their deterministic hybrid order.
+      rerank: false,
       memoryTypes: [memoryType],
       tags: anchorTags.length > 0 ? anchorTags : undefined,
       people: anchorPeople.length > 0 ? anchorPeople : undefined,
@@ -1528,5 +1545,14 @@ export async function retrieveContext(topicKey: string, query: string, input: Re
   }
 
   const memories = dedupeMemoriesById([...anchors, ...followups.flatMap((item) => item.result)]);
-  return { topicKey: normalizedTopicKey, query, anchors, anchorTags, anchorPeople, followups, memories };
+  return {
+    topicKey: normalizedTopicKey,
+    query,
+    anchors,
+    anchorTags,
+    anchorPeople,
+    followups,
+    memories,
+    ...(shouldRerank ? { rerankApplied: anchorRerank.rerankApplied } : {}),
+  };
 }

@@ -403,10 +403,13 @@ code
   .option('--literal <text>', 'search exact text ignoring case (repeatable)', (text: string, literals: string[]) => [...literals, text], [])
   .option('--path <path>', 'limit results to a file or directory in the checkout', '.')
   .option('--no-rg', 'use cx alone when this environment cannot run rg')
+  .option('--include-declarations', 'include .d.ts declaration files in results')
+  .option('--include-tests', 'include test files and test directories in results')
   .option('--format <format>', 'grouped text only', 'text')
   .option('-l, --limit <number>', 'maximum locations to return (1–12)', '3')
   .action(async (query: string, options: {
-    keywords?: string; literal: string[]; path: string; rg: boolean; format: string; limit: string;
+    keywords?: string; literal: string[]; path: string; rg: boolean;
+    includeDeclarations?: boolean; includeTests?: boolean; format: string; limit: string;
   }) => {
     const args = process.argv.slice(4);
     const valueOptions = new Set(['--keywords', '--literal', '--path', '--format', '--limit', '-l']);
@@ -422,6 +425,8 @@ code
     const result = await locateCode(query, options.keywords ?? '', options.path, Number(options.limit), {
       literals: options.literal,
       useRg: options.rg,
+      includeDeclarations: options.includeDeclarations,
+      includeTests: options.includeTests,
     });
     process.stdout.write(`${formatCodeLocations(result)}\n`);
   });

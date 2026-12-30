@@ -11,7 +11,20 @@ export const RERANK_LIMIT = 12;
 
 type TransformersModule = typeof import('@huggingface/transformers');
 const importTransformers = new Function('return import("@huggingface/transformers")') as () => Promise<TransformersModule>;
-let runtime: ReturnType<typeof loadRuntime> | undefined;
+type RerankRuntime = Awaited<ReturnType<typeof loadRuntime>>;
+type RuntimeLoader = () => Promise<RerankRuntime>;
+const RUNTIME_RETRY_MS = 60_000;
+let runtime: Promise<RerankRuntime> | undefined;
+let runtimeFailure: { retryAt: number } | undefined;
+let runtimeLoader: RuntimeLoader = loadRuntime;
+let clock: () => number = Date.now;
+
+export function resetRerankerStateForTests(options: { loadRuntime?: RuntimeLoader; now?: () => number } = {}) {
+  runtime = undefined;
+  runtimeFailure = undefined;
+  runtimeLoader = options.loadRuntime ?? loadRuntime;
+  clock = options.now ?? Date.now;
+}
 
 async function hasFile(file: string) {
   try {
@@ -72,16 +85,31 @@ export function limitRerankQuery(query: string, tokenizer: Pick<Awaited<ReturnTy
   return text.slice(0, lower);
 }
 
+async function getRuntime(): Promise<RerankRuntime> {
+  if (!runtime && runtimeFailure && clock() < runtimeFailure.retryAt) {
+    throw new Error('Reranker model load failed recently; retry after cooldown');
+  }
+  if (!runtime) {
+    const pending = runtimeLoader();
+    const tracked = pending.catch((error) => {
+      if (runtime === tracked) runtime = undefined;
+      runtimeFailure = { retryAt: clock() + RUNTIME_RETRY_MS };
+      throw error;
+    });
+    runtime = tracked;
+    tracked.then(() => {
+      if (runtime === tracked) runtimeFailure = undefined;
+    }, () => {});
+  }
+  return runtime;
+}
+
 export async function rankCandidates(query: string, candidates: string[]) {
   const indices = candidates.map((_, index) => index);
   if (indices.length < 2) return { indices, applied: false };
 
-  runtime ??= loadRuntime().catch((error) => {
-    runtime = undefined;
-    throw error;
-  });
   try {
-    const { tokenizer, model } = await runtime;
+    const { tokenizer, model } = await getRuntime();
     const boundedQuery = limitRerankQuery(query, tokenizer);
     const inputs = tokenizer(candidates.map(() => boundedQuery), {
       text_pair: candidates.map((text) => text.slice(0, 4000)),

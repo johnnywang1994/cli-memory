@@ -180,6 +180,46 @@ test('memory and document search forward the optional reranking flag', async (t)
   }
 });
 
+test('rerank tool validates inputs and returns ranked indices over REST', async (t) => {
+  const reranker = require('../bin/lib/reranker');
+  const tokenizer = Object.assign(
+    (_texts, options) => ({ pairs: options.text_pair }),
+    { encode: (text) => Array.from(String(text)).map(() => 1) },
+  );
+  const model = async (inputs) => ({
+    logits: {
+      data: Float32Array.from(inputs.pairs.map((_text, index) => [1, 10, 5][index] ?? -1)),
+    },
+  });
+  reranker.resetRerankerStateForTests({ loadRuntime: async () => ({ tokenizer, model }) });
+  try {
+    const base = await withServer(t, { service: service(), apiOnly: true });
+    const response = await fetch(`${base}/api/tools/rerank`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'cache policy', candidates: ['first', 'second', 'third'] }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).data, { indices: [1, 2, 0], applied: true });
+
+    for (const payload of [
+      { query: 'cache', candidates: Array.from({ length: 13 }, (_, index) => `candidate ${index}`) },
+      { query: 'cache', candidates: ['valid', '  '] },
+      { query: '', candidates: ['a', 'b'] },
+    ]) {
+      const invalid = await fetch(`${base}/api/tools/rerank`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(invalid.status, 400);
+      assert.equal((await invalid.json()).success, false);
+    }
+  } finally {
+    reranker.resetRerankerStateForTests();
+  }
+});
+
 test('list responses preserve vector compatibility metadata', async (t) => {
   const base = await withServer(t, { service: service(), apiOnly: true });
   const response = await fetch(`${base}/api/topics/project/memories`);

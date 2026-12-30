@@ -275,6 +275,97 @@ test('retrieve-context prefers long-term anchors and only supplements with worki
   }
 });
 
+test('retrieve-context reranks anchors once and reports rerankApplied', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const reranker = require('../bin/lib/reranker');
+    await memory.storeMemory('project', {
+      content: 'Ordinary cache policy for requests.',
+      memoryType: 'Decision',
+      importance: 8,
+      tags: ['cache'],
+    });
+    await memory.storeMemory('project', {
+      content: 'Preferred cache policy for requests.',
+      memoryType: 'Decision',
+      importance: 8,
+      tags: ['cache'],
+    });
+    const calls = { modelCalls: 0 };
+    const tokenizer = Object.assign(
+      (_texts, options) => ({ pairs: options.text_pair }),
+      { encode: (text) => Array.from(String(text)).map(() => 1) },
+    );
+    const model = async (inputs) => {
+      calls.modelCalls += 1;
+      return {
+        logits: {
+          data: Float32Array.from(inputs.pairs.map((text) => text.includes('Preferred') ? 2 : 0)),
+        },
+      };
+    };
+    reranker.resetRerankerStateForTests({ loadRuntime: async () => ({ tokenizer, model }) });
+    try {
+      const result = await memory.retrieveContext('project', 'cache', {
+        anchorLimit: 2,
+        followupLimit: 1,
+        touch: false,
+        rerank: true,
+      });
+      assert.equal(result.rerankApplied, true);
+      assert.match(result.anchors[0].content, /Preferred cache policy/);
+      assert.equal(calls.modelCalls, 1);
+    } finally {
+      reranker.resetRerankerStateForTests();
+    }
+  } finally {
+    restoreFetch();
+  }
+});
+
+test('search-memories reranks hybrid results and reports rerankApplied', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { memory } = loadModules();
+    const reranker = require('../bin/lib/reranker');
+    await memory.storeMemory('project', { content: 'Alpha cache invalidation rule.', memoryType: 'Decision', importance: 8 });
+    await memory.storeMemory('project', { content: 'Beta cache invalidation rule.', memoryType: 'Decision', importance: 8 });
+    const initial = await memory.searchMemories('project', 'cache invalidation', { limit: 2, touch: false });
+    assert.equal(initial.memories.length, 2);
+    const calls = { modelCalls: 0 };
+    const tokenizer = Object.assign(
+      (_texts, options) => ({ pairs: options.text_pair }),
+      { encode: (text) => Array.from(String(text)).map(() => 1) },
+    );
+    const model = async (inputs) => {
+      calls.modelCalls += 1;
+      return {
+        logits: {
+          data: Float32Array.from(inputs.pairs.map((_text, index) => index === 1 ? 10 : index === 0 ? 1 : -1)),
+        },
+      };
+    };
+    reranker.resetRerankerStateForTests({ loadRuntime: async () => ({ tokenizer, model }) });
+    try {
+      const reranked = await memory.searchMemories('project', 'cache invalidation', { limit: 2, touch: false, rerank: true });
+      assert.equal(reranked.rerankApplied, true);
+      assert.deepEqual(reranked.memories.map((item) => item.id), [initial.memories[1].id, initial.memories[0].id]);
+      assert.equal(calls.modelCalls, 1);
+    } finally {
+      reranker.resetRerankerStateForTests();
+    }
+  } finally {
+    restoreFetch();
+  }
+});
+
 test('review surfaces stale candidates without touching usage signals', async () => {
   const restoreFetch = withFetchStub(async (_url, options) => {
     const body = JSON.parse(String(options.body));

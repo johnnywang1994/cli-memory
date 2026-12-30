@@ -2,23 +2,42 @@
 
 ## Locate code by behavior
 
-From the target checkout:
+From the target checkout root (or a subdirectory with an explicit `--path`):
 
 ```sh
 cli-memory code locate "在哪裡合併預設和自訂設定？" --keywords "merge default user settings" --path src --limit 3
 ```
 
-- Keep the question in its original language. Pass likely identifiers through
-  `--keywords`, and use `--path` to scope a known file or directory. `--limit`
-  defaults to 3 and accepts up to 12.
+- Keep the question in its original language. Pass 2–4 distinctive identifiers
+  through `--keywords`, and use `--path` to scope a known file or directory.
+  Avoid stacking generic words such as `database store export import`; they
+  create many weak text matches. `--limit` defaults to 3 and accepts up to 12.
 - The locator combines `cx` symbols and `rg` text hits and reranks them locally.
   It prints grouped text with global ranks and match anchors. Copy or narrow
   the `path:start-end` headers and verify the relevant source. If it prints
   `reranked: no`, keep the initial order. Do not rerank those locations again.
+  `reranked: yes` only means ordering was applied, not that results are relevant;
+  do not raise `--limit` to compensate for noisy results. Narrow `--path`, add
+  `--literal`, or split the question by responsibility instead.
+- Prefer symbol hits (`[cx]` / `[cx+rg]` with a named symbol and multi-line
+  range) over bare `[text match]` lines. Single-line text hits, declaration
+  files, tests, and constant/export tables are low-confidence leads unless you
+  are specifically looking for them.
+- By default the locator skips tests (including `tests/`, `__tests__/`,
+  `__mocks__/`, and common test file naming such as `.test.`, `.spec.`,
+  `_test.*`, `*Test.java`), docs, generated and build output, dependency
+  directories, declaration files (`*.d.ts`), minified bundles, lockfiles, and
+  files larger than 256 KiB. Pass `--include-tests` when tests are the target,
+  `--include-declarations` for declarations, or pass an excluded file
+  explicitly to `--path`.
+- When a locator header reports a huge span (for example `49-901`), do not read
+  the whole file blindly. Read the named symbol and a narrow window with
+  `code read`, then expand only if needed.
 - Use repeatable `--literal` for exact text and `--no-rg` when only `cx` is
   available. Missing tools produce platform-specific hints; do not install
   anything automatically. On Ubuntu/WSL, install both dependencies in the
-  same Linux environment as `cli-memory`.
+  same Linux environment as `cli-memory`. If a tool is missing, tell the user
+  what is missing, where it was checked, and the activation/install command.
 - If you know the symbol, use `cx` directly. If the next caller is unclear,
   use `cx references --name <symbol> --context` once, pick the relevant call
   sites, and verify them in source. Do not follow every reference.
@@ -38,6 +57,11 @@ src/cache.ts:70-95'
   The default shared output budget is 24 KiB; `--max-bytes` allows up to 48 KiB.
 - `code read` returns numbered source. Check omission notices and read any
   missing evidence with a smaller batch before citing it.
+- Before a batch of reads, check `command -v bun` once. If Bun is missing, check
+  `$HOME/.bun/bin/bun` and prepend `$HOME/.bun/bin` to PATH for the command
+  instead of reinstalling; non-interactive shells do not load `~/.zshrc`.
+  If Bun is genuinely unavailable, stop and report the blocker rather than
+  retrying the same read unchanged.
 - The reader requires Bun on supported macOS or Linux. It does not require an
   Agent plugin. If Bun or kernel support is unavailable, use the Agent's native
   read tool with the same file and line windows; do not install Bun automatically.

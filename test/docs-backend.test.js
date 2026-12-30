@@ -104,6 +104,47 @@ test('indexes txt/md/html/csv/docx into a collection with provenance and searcha
   }
 });
 
+test('search-docs reranks chunks and reports rerankApplied', async () => {
+  const restoreFetch = withFetchStub(async (_url, options) => {
+    const body = JSON.parse(String(options.body));
+    return { ok: true, json: { embeddings: [semanticVector(body.input)] } };
+  });
+  try {
+    const { docs } = loadDocsModules();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-docs-rerank-'));
+    writeFixtureFile(dir, 'a.txt', 'cache invalidation alpha');
+    writeFixtureFile(dir, 'b.txt', 'cache invalidation beta');
+    await docs.indexDocs('project', [dir]);
+    const initial = await docs.searchDocs('project', 'cache invalidation', { limit: 2 });
+    assert.equal(initial.chunks.length, 2);
+    const reranker = require('../bin/lib/reranker');
+    const calls = { modelCalls: 0 };
+    const tokenizer = Object.assign(
+      (_texts, options) => ({ pairs: options.text_pair }),
+      { encode: (text) => Array.from(String(text)).map(() => 1) },
+    );
+    const model = async (inputs) => {
+      calls.modelCalls += 1;
+      return {
+        logits: {
+          data: Float32Array.from(inputs.pairs.map((_text, index) => index === 1 ? 10 : index === 0 ? 1 : -1)),
+        },
+      };
+    };
+    reranker.resetRerankerStateForTests({ loadRuntime: async () => ({ tokenizer, model }) });
+    try {
+      const reranked = await docs.searchDocs('project', 'cache invalidation', { limit: 2, rerank: true });
+      assert.equal(reranked.rerankApplied, true);
+      assert.deepEqual(reranked.chunks.map((chunk) => chunk.id), [initial.chunks[1].id, initial.chunks[0].id]);
+      assert.equal(calls.modelCalls, 1);
+    } finally {
+      reranker.resetRerankerStateForTests();
+    }
+  } finally {
+    restoreFetch();
+  }
+});
+
 test('doc collections are isolated by topicKey', async () => {
   const restoreFetch = withFetchStub(async (_url, options) => {
     const body = JSON.parse(String(options.body));

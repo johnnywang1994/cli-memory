@@ -1,11 +1,26 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { rankCandidates, RERANK_LIMIT } from './reranker';
-import { textMatches, type TextMatch } from './code-text-search';
+import { MAX_CODE_FILE_BYTES, textMatches, type TextMatch } from './code-text-search';
 
 const exec = promisify(execFile);
 const RANGES_PER_HEADER = 8;
+const DECLARATION_FILE = /\.d\.[cm]?ts$/i;
+const SYMBOL_NOISE = new RegExp([
+  '(?:^|/)(?:generated|node_modules|dist|build|out|coverage|\\.next|\\.nuxt|\\.output|target)(?:/|$)',
+  '\\.min\\.(?:js|mjs|cjs|css)$',
+  '(?:^|/)(?:package-lock\\.json|npm-shrinkwrap\\.json|pnpm-lock\\.yaml|yarn\\.lock|bun\\.lockb?|Cargo\\.lock|poetry\\.lock|Pipfile\\.lock|composer\\.lock|Gemfile\\.lock)$',
+].join('|'), 'i');
+const TEST_NOISE = new RegExp([
+  '(?:^|/)(?:e2e|fixtures|specs?|tests?|__tests__|__mocks__|__snapshots__|testdata)(?:/|$)',
+  '(?:^|/)(?:test_[^/]+|[^/]*[._-](?:test|tests|spec|specs)\\.[^/]+)',
+  '\\.stories\\.',
+].join('|'), 'i');
+// Case-sensitive so production files such as Contest.java are not mistaken for tests.
+const CAMEL_TEST_FILE = /(?:Test|Tests|IT|Spec)\.(?:java|kt|kts|cs|php|swift|scala|groovy)$/;
+const TEXT_NOISE = /(?:^|\/)(?:openspec|docs)(?:\/|$)|\.mdx?$/i;
 type CodeSymbol = { file: string; name: string; signature?: string; kind?: string; range?: string };
 type CodeDefinition = { file: string; line: number };
 type CodeLocation = { file: string; line: number; endLine?: number; symbol: string | null; signature?: string };
@@ -102,7 +117,9 @@ export async function locateCode(
   keywords: string,
   directory: string,
   limit: number,
-  { literals = [], useRg = true }: { literals?: string[]; useRg?: boolean } = {},
+  { literals = [], useRg = true, includeDeclarations = false, includeTests = false }: {
+    literals?: string[]; useRg?: boolean; includeDeclarations?: boolean; includeTests?: boolean;
+  } = {},
 ): Promise<LocatedCode> {
   const keywordText = keywords || query;
   const terms = [...new Set(words(keywordText))];
@@ -123,18 +140,33 @@ export async function locateCode(
   };
   const inScope = (file: string) => !scope || file === scope || file.startsWith(`${scope}/`);
   const acceptSymbol = (file: string) => file === scope || (inScope(file)
-    && !/(?:^|\/)(?:e2e|fixtures|specs?|generated)(?:\/|$)|\.(?:test|spec|stories)\./i.test(file));
+    && !SYMBOL_NOISE.test(file)
+    && (includeDeclarations || !DECLARATION_FILE.test(file))
+    && (includeTests || !(TEST_NOISE.test(file) || CAMEL_TEST_FILE.test(file))));
   const acceptText = (file: string) => file === scope || (acceptSymbol(file)
-    && !/(?:^|\/)(?:__tests__|tests?|openspec|docs)(?:\/|$)|(?:^|\/)test_[^/]+|\.mdx?$/i.test(file));
+    && !TEXT_NOISE.test(file));
+  const fileSizeCache = new Map<string, Promise<boolean>>();
+  const withinSizeLimit = (file: string) => {
+    if (file === scope) return Promise.resolve(true);
+    let cached = fileSizeCache.get(file);
+    if (!cached) {
+      cached = fs.promises.stat(path.resolve(file)).then(
+        info => info.isFile() && info.size <= MAX_CODE_FILE_BYTES,
+        () => true,
+      );
+      fileSizeCache.set(file, cached);
+    }
+    return cached;
+  };
   const identifiers = (keywordText.match(/[a-z0-9_]+/gi) ?? []).filter(word => word.includes('_'));
   const textPatterns = patterns.length > 0 ? patterns : [...new Set([...identifiers, ...terms])];
   const exactPatterns = (patterns.length > 0 ? patterns : identifiers).map(pattern => pattern.toLowerCase());
   const [symbols, { matches, textSearchTruncated }] = await Promise.all([
-    cx<CodeSymbol>(['symbols', '--kind', 'fn', '--no-tests', '--all']),
+    cx<CodeSymbol>(['symbols', '--kind', 'fn', ...(includeTests ? [] : ['--no-tests']), '--all']),
     useRg ? textMatches(textPatterns, scope, acceptText, score) : { matches: [], textSearchTruncated: false },
   ]);
   const occurrences = new Map<string, number>();
-  const shortlist = symbols
+  const rankedSymbols = symbols
     .map(symbol => {
       // cx lists same-file definitions in source order. Count before filtering
       // or ranking so an overload keeps its original definition offset.
@@ -150,8 +182,14 @@ export async function locateCode(
       score: 4 * score(symbol.name) + 3 * score(symbol.file) + score(symbol.signature ?? ''),
     }))
     .filter(symbol => symbol.score > 0)
-    .sort((left, right) => right.score - left.score)
-    .slice(0, RERANK_LIMIT);
+    .sort((left, right) => right.score - left.score);
+  const shortlist: typeof rankedSymbols = [];
+  for (const symbol of rankedSymbols) {
+    if (await withinSizeLimit(symbol.file)) {
+      shortlist.push(symbol);
+      if (shortlist.length === RERANK_LIMIT) break;
+    }
+  }
 
   const files = new Set([...shortlist.map(({ file }) => file), ...matches.map(({ file }) => file)]);
   const ranges = new Map(await Promise.all([...files].map(async file => [file, await symbolRanges(file)] as const)));

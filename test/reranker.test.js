@@ -4,8 +4,74 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { limitRerankQuery } = require('../bin/lib/reranker');
+const { limitRerankQuery, rankCandidates, rerankResults, resetRerankerStateForTests } = require('../bin/lib/reranker');
 const { cxInstallHint } = require('../bin/lib/code-locator');
+
+function createRerankerRuntime(scores) {
+  const calls = { modelCalls: 0, tokenizeCalls: 0 };
+  const tokenizer = Object.assign(
+    (texts, options) => {
+      calls.tokenizeCalls += 1;
+      return { pairs: options.text_pair };
+    },
+    { encode: (text) => Array.from(String(text)).map(() => 1) },
+  );
+  const model = async (inputs) => {
+    calls.modelCalls += 1;
+    const values = inputs.pairs.map((text, index) => scores(text, index));
+    return { logits: { data: Float32Array.from(values) } };
+  };
+  return { calls, runtime: { tokenizer, model } };
+}
+
+test('rankCandidates applies model logits in descending relevance order', async () => {
+  const { calls, runtime } = createRerankerRuntime((text) => ({ low: 0.1, high: 0.9, middle: 0.5 })[text]);
+  resetRerankerStateForTests({ loadRuntime: async () => runtime });
+  try {
+    const result = await rankCandidates('cache policy', ['low', 'high', 'middle']);
+    assert.deepEqual(result, { indices: [1, 2, 0], applied: true });
+    assert.equal(calls.tokenizeCalls, 1);
+    assert.equal(calls.modelCalls, 1);
+  } finally {
+    resetRerankerStateForTests();
+  }
+});
+
+test('rerankResults reorders results while blending the existing rank', async () => {
+  const { runtime } = createRerankerRuntime((text) => ({ A: 0.8, B: 0.3, C: 0.1, D: 0.9 })[text]);
+  resetRerankerStateForTests({ loadRuntime: async () => runtime });
+  try {
+    const result = await rerankResults('query', ['A', 'B', 'C', 'D'], (text) => text);
+    assert.equal(result.rerankApplied, true);
+    assert.deepEqual(result.results, ['A', 'D', 'B', 'C']);
+  } finally {
+    resetRerankerStateForTests();
+  }
+});
+
+test('reranker load failures are cached across requests until the cooldown expires', async () => {
+  let now = 1000;
+  let loads = 0;
+  resetRerankerStateForTests({
+    now: () => now,
+    loadRuntime: async () => {
+      loads += 1;
+      if (loads === 1) throw new Error('offline');
+      return createRerankerRuntime(() => 0.5).runtime;
+    },
+  });
+  try {
+    assert.deepEqual(await rankCandidates('query', ['a', 'b']), { indices: [0, 1], applied: false });
+    assert.deepEqual(await rankCandidates('query', ['a', 'b']), { indices: [0, 1], applied: false });
+    assert.equal(loads, 1);
+
+    now += 60_001;
+    assert.deepEqual(await rankCandidates('query', ['a', 'b']), { indices: [0, 1], applied: true });
+    assert.equal(loads, 2);
+  } finally {
+    resetRerankerStateForTests();
+  }
+});
 
 test('missing cx installation hints distinguish Windows from Linux and WSL', () => {
   assert.match(cxInstallHint('win32'), /PowerShell: `irm .*\/install\.ps1 \| iex`/);
@@ -118,6 +184,70 @@ test('code locate resolves same-name definitions and ranks before limiting outpu
   assert.equal(child.status, 0, child.error?.message ?? child.stderr);
 });
 
+test('code locate skips declarations, generated noise, tests, and oversized files by default', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-code-filters-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const testFiles = ['src/utils.test.ts', 'tests/integration.ts', 'src/__tests__/helper.ts',
+    'pkg/handler_test.go', 'src/ApiTest.java', 'src/story.stories.ts', 'src/__mocks__/fixture.ts'];
+  const files = ['src/app.ts', 'src/small.ts', 'src/Contest.ts', 'src/types.d.ts',
+    'src/bundle.min.js', 'package-lock.json', 'build/output.ts', 'node_modules/pkg/index.js',
+    ...testFiles];
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(path.join(directory, file)), { recursive: true });
+    fs.writeFileSync(path.join(directory, file), 'const small = true;\n');
+  }
+  fs.mkdirSync(path.join(directory, 'public'), { recursive: true });
+  fs.writeFileSync(path.join(directory, 'public', 'mgba.js'), Buffer.alloc(300 * 1024, 'a'));
+  const cxFiles = [...files, 'public/mgba.js'];
+  const testFilesJson = JSON.stringify(testFiles);
+  fs.writeFileSync(path.join(directory, 'cx'), `#!${process.execPath}
+    const files = ${JSON.stringify(cxFiles)};
+    const testFiles = new Set(${testFilesJson});
+    if (process.argv.includes('symbols')) {
+      const noTests = process.argv.includes('--no-tests');
+      console.log(JSON.stringify(files
+        .filter(file => !noTests || !testFiles.has(file))
+        .map(file => ({ file, name: 'mergeSettings', signature: 'function mergeSettings()' }))));
+    } else if (process.argv.includes('overview')) {
+      console.log(JSON.stringify([{ name: 'mergeSettings', kind: 'fn', range: '1-5' }]));
+    }
+  `, { mode: 0o755 });
+  const locator = JSON.stringify(path.join(__dirname, '..', 'bin', 'lib', 'code-locator'));
+  const reranker = JSON.stringify(path.join(__dirname, '..', 'bin', 'lib', 'reranker'));
+  const script = `
+    const assert = require('node:assert/strict');
+    const { locateCode } = require(${locator});
+    require(${reranker}).rankCandidates = async (_query, candidates) => ({
+      applied: false, indices: candidates.map((_, index) => index),
+    });
+    (async () => {
+      const found = await locateCode('merge settings', 'merge settings', '.', 12, { useRg: false });
+      assert.deepEqual(found.results.map(result => result.file).sort(), ['src/Contest.ts', 'src/app.ts', 'src/small.ts']);
+      const withDeclarations = await locateCode('merge settings', 'merge settings', '.', 12, {
+        useRg: false, includeDeclarations: true,
+      });
+      assert.ok(withDeclarations.results.some(result => result.file === 'src/types.d.ts'));
+      assert.ok(!withDeclarations.results.some(result => result.file === 'public/mgba.js'));
+      const withTests = await locateCode('merge settings', 'merge settings', '.', 12, {
+        useRg: false, includeTests: true,
+      });
+      const withTestsFiles = withTests.results.map(result => result.file);
+      for (const file of ${testFilesJson}) assert.ok(withTestsFiles.includes(file), file);
+      assert.ok(!withTestsFiles.includes('src/types.d.ts'));
+      assert.ok(!withTestsFiles.includes('public/mgba.js'));
+      const explicit = await locateCode('merge settings', 'merge settings', 'public/mgba.js', 1, { useRg: false });
+      assert.deepEqual(explicit.results.map(result => result.file), ['public/mgba.js']);
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+  `;
+  const child = spawnSync(process.execPath, ['-e', script], {
+    cwd: directory,
+    env: { ...process.env, PATH: `${directory}${path.delimiter}${process.env.PATH}` },
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+});
+
 test('code locate merges repeatable literal hits and prints copyable text ranges', {
   skip: process.platform === 'win32' && 'fixture uses POSIX executable scripts',
 }, t => {
@@ -132,7 +262,7 @@ test('code locate merges repeatable literal hits and prints copyable text ranges
     ]));
   `, { mode: 0o755 });
   fs.writeFileSync(path.join(directory, 'rg'), `#!${process.execPath}
-    if (!['--fixed-strings', '  CACHE_MISS', 'CACHE_STALE', '--literal-value'].every(arg => process.argv.includes(arg))) process.exit(2);
+    if (!['--fixed-strings', '--max-filesize', '262144', '  CACHE_MISS', 'CACHE_STALE', '--literal-value'].every(arg => process.argv.includes(arg))) process.exit(2);
     const path = {text:'src/settings.ts'};
     for (const [line_number, text] of [[17, 'CACHE_MISS'], [31, 'CACHE_STALE'], [80, 'CACHE_MISS']]) {
       console.log(JSON.stringify({type:'match',data:{path,line_number,lines:{text:text + ' fixture source'},submatches:[{match:{text}}]}}));

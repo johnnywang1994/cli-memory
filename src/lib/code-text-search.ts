@@ -7,6 +7,7 @@ const RG_RELEASES = 'https://github.com/BurntSushi/ripgrep/releases';
 const MATCHES_PER_FILE = 256;
 const RETAINED_MATCHES_PER_FILE = 64;
 const CONTEXT_LINES = 5;
+export const MAX_CODE_FILE_BYTES = 256 * 1024;
 
 type MatchLocation = { line: number; keywords: string[]; weight: number };
 export type TextMatch = MatchLocation & { file: string; text: string };
@@ -34,7 +35,7 @@ export async function textMatches(
 ): Promise<{ matches: TextMatch[]; textSearchTruncated?: boolean }> {
   const child = spawn('rg', [
     '--json', '--fixed-strings', '--ignore-case', '--max-count', String(MATCHES_PER_FILE),
-    '--max-filesize', '1M', '--context', String(CONTEXT_LINES), '--threads', '1',
+    '--max-filesize', String(MAX_CODE_FILE_BYTES), '--context', String(CONTEXT_LINES), '--threads', '1',
     ...patterns.flatMap(pattern => ['-e', pattern]), '--', scope || '.',
   ], { stdio: ['ignore', 'pipe', 'ignore'] });
   const completion = new Promise<{ code?: number | null; error?: NodeJS.ErrnoException }>(resolve => {
