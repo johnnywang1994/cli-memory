@@ -9,7 +9,7 @@ const RETAINED_MATCHES_PER_FILE = 64;
 const CONTEXT_LINES = 5;
 export const MAX_CODE_FILE_BYTES = 256 * 1024;
 
-type MatchLocation = { line: number; keywords: string[]; weight: number };
+type MatchLocation = { line: number; keywords: string[]; weight: number; lineText: string };
 export type TextMatch = MatchLocation & { file: string; text: string };
 type RgEvent = {
   type: string;
@@ -54,10 +54,10 @@ export async function textMatches(
   const finishFile = () => {
     if (activeFile && pending.length > 0) {
       const file = activeFile;
-      const matches = pending.map(({ line, weight, keywords }) => {
+      const matches = pending.map(({ line, weight, keywords, lineText }) => {
         const text = Array.from({ length: 2 * CONTEXT_LINES + 1 }, (_, index) =>
           context.get(line + index - CONTEXT_LINES)).filter(Boolean).join('\n');
-        return { file, line, keywords, text, weight: weight + 3 * score(text) };
+        return { file, line, keywords, lineText, text, weight: weight + 3 * score(text) };
       });
       matches.sort((left, right) => right.weight - left.weight).splice(RETAINED_MATCHES_PER_FILE);
       files.push({ weight: matches[0].weight, matches });
@@ -90,7 +90,7 @@ export async function textMatches(
       if (type === 'match') {
         const keywords = [...new Set((data.submatches ?? []).flatMap(({ match }) =>
           match?.text ? [match.text.toLowerCase()] : []))];
-        pending.push({ line, keywords, weight: score(file) + 4 * score(text) + keywords.length });
+        pending.push({ line, keywords, lineText: text, weight: score(file) + 4 * score(text) + keywords.length });
       }
     }
     finishFile();

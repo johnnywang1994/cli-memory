@@ -141,7 +141,9 @@ the context an agent needs to load:
   text matches, filters common noise (tests, docs, generated files,
   declarations, minified files, lockfiles, and oversized files), reranks the
   shortlist locally, and prints compact `path:start-end` hints **without source
-  bodies**.
+  bodies**. The default limit is 6 locations so one query can surface several
+  relevant files; `code outline` lists symbols directly when you already know
+  the area.
 - `code read` then fetches only the selected ranges as numbered source under a
   shared output budget, so the agent verifies exact lines instead of reading
   whole files.
@@ -191,6 +193,21 @@ Windows installation is separate. Open a new PowerShell window after the
 Windows installer updates `PATH`. Check with `cx --version`, then install any
 project grammars you need (for example, `cx lang add typescript`).
 
+### `code outline`: list symbols in a file or directory
+
+When you know the area but not the symbol names, `code outline` lists symbols
+and line ranges in one call with `cx overview --full`:
+
+```bash
+cli-memory code outline src/containers/Diagnosis
+```
+
+Subdirectories are expanded recursively up to `--depth` (default 4, range
+0–10). Tests, docs/Markdown, generated/build noise, declaration files, and
+oversized files are excluded by default; use `--include-tests`,
+`--include-declarations`, `--limit` (default 200), or `--depth` to adjust the
+output.
+
 ### `code read`: read known source ranges
 
 If you already know the paths and line numbers, skip `code locate`. Use commas
@@ -199,6 +216,10 @@ for ranges in one file and newlines between files:
 ```sh
 cli-memory code read 'src/settings.ts:42-68,120
 src/cache.ts:70-95'
+# or pass several expressions as separate arguments:
+cli-memory code read src/settings.ts:42-68,120 src/cache.ts:70-95
+# a bare path reads the whole file:
+cli-memory code read src/small.ts
 ```
 
 `code read` uses the bundled checkout-confined reader. It requires Bun on a
@@ -206,8 +227,9 @@ supported macOS or Linux kernel and does not require `cx`, `rg`, or an OpenCode
 plugin. It reads up to eight requested ranges per call, with a shared
 24 KiB default budget and 48 KiB maximum. Use `--max-bytes` to set a different
 budget for a call. Output preserves original line numbers and reports omitted
-ranges. If Bun is unavailable, use your usual file-reading tool for the same
-line ranges.
+ranges. Batch related files and ranges into one call to avoid extra agent
+round-trips. If Bun is unavailable, use your usual file-reading tool for the
+same line ranges.
 
 ## Daemon mode
 

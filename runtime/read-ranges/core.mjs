@@ -28,8 +28,10 @@ function mergeRanges(ranges) {
   const merged = [];
   for (const range of ranges.sort((left, right) => left.start - right.start)) {
     const previous = merged.at(-1);
-    if (previous && range.start <= previous.end + 1) previous.end = Math.max(previous.end, range.end);
-    else merged.push(range);
+    if (previous && range.start <= previous.end + 1) {
+      previous.end = Math.max(previous.end, range.end);
+      previous.wholeFile = previous.wholeFile || range.wholeFile;
+    } else merged.push({ ...range });
   }
   return merged;
 }
@@ -94,7 +96,7 @@ async function readRanges({ ranges, maxBytes, directory, root, openSource, autho
 
   const unavailable = [];
   const targets = new Set();
-  for (const { path: requested, start, end } of ranges) {
+  for (const { path: requested, start, end, wholeFile } of ranges) {
     signal?.throwIfAborted();
     const absolute = path.resolve(directory, requested);
     const file = await realpath(absolute).catch(() => null);
@@ -102,13 +104,14 @@ async function readRanges({ ranges, maxBytes, directory, root, openSource, autho
     const relative = file ? path.relative(root, file) : null;
     const expected = relative ? await sourceStat(openSource, relative) : null;
     if (!expected?.isFile() || expected.size > MAX_FILE_BYTES) {
-      unavailable.push(`Omitted ${requested}:${start}-${end} (file unavailable)\n`);
+      const label = wholeFile ? requested : `${requested}:${start}-${end}`;
+      unavailable.push(`Omitted ${label} (file unavailable)\n`);
       continue;
     }
     const label = readResource(root, file);
     if (!permissions.has(label)) targets.add(label);
     if (!files.has(file)) files.set(file, { label, relative, expected, ranges: [] });
-    files.get(file).ranges.push({ start, end });
+    files.get(file).ranges.push({ start, end, wholeFile });
   }
   if (targets.size > 0) await authorize([...targets]);
   signal?.throwIfAborted();
@@ -124,8 +127,15 @@ async function readRanges({ ranges, maxBytes, directory, root, openSource, autho
     }
     entry.ranges = mergeRanges(entry.ranges);
     // Reserve space to report any omitted range even if the source fills the response.
-    for (const { end } of entry.ranges) {
-      remaining -= Buffer.byteLength(`Omitted ${label}:${end}-${end} (source output budget)\n`);
+    for (const { end, wholeFile } of entry.ranges) {
+      if (wholeFile) {
+        remaining -= Math.max(
+          Buffer.byteLength(`Omitted ${label} (file unavailable)\n`),
+          Buffer.byteLength(`Omitted ${label} (empty file)\n`),
+        );
+      } else {
+        remaining -= Buffer.byteLength(`Omitted ${label}:${end}-${end} (source output budget)\n`);
+      }
       remainingLines--;
     }
   }
@@ -138,16 +148,27 @@ async function readRanges({ ranges, maxBytes, directory, root, openSource, autho
     } catch (error) {
       if (signal?.aborted) throw error;
     }
-    for (const { start, end } of ranges) {
-      if (!lines || start > lines.length) {
-        notes.push(`Omitted ${label}:${start}-${end} (${lines ? 'past end of file' : 'file unavailable'})\n`);
+    for (const { start, end, wholeFile } of ranges) {
+      if (!lines) {
+        notes.push(wholeFile
+          ? `Omitted ${label} (file unavailable)\n`
+          : `Omitted ${label}:${start}-${end} (file unavailable)\n`);
         continue;
       }
-      const header = `${label}:${start}-${end}\n`;
+      if (wholeFile && lines.length === 0) {
+        notes.push(`Omitted ${label} (empty file)\n`);
+        continue;
+      }
+      const effectiveEnd = wholeFile ? lines.length : end;
+      if (start > effectiveEnd) {
+        notes.push(`Omitted ${label}:${start}-${effectiveEnd} (past end of file)\n`);
+        continue;
+      }
+      const header = `${label}:${start}-${effectiveEnd}\n`;
       const excerpt = [];
       let used = Buffer.byteLength(header);
       let line = start;
-      for (; line <= Math.min(end, lines.length); line++) {
+      for (; line <= Math.min(effectiveEnd, lines.length); line++) {
         const row = `${line}: ${lines[line - 1]}\n`;
         const bytes = Buffer.byteLength(row);
         if (used + bytes > remaining || excerpt.length + 2 > remainingLines) break;
@@ -159,9 +180,9 @@ async function readRanges({ ranges, maxBytes, directory, root, openSource, autho
         remaining -= used;
         remainingLines -= excerpt.length + 1;
       }
-      if (line <= end) {
+      if (line <= effectiveEnd) {
         const reason = line > lines.length ? 'past end of file' : 'source output budget';
-        notes.push(`Omitted ${label}:${line}-${end} (${reason})\n`);
+        notes.push(`Omitted ${label}:${line}-${effectiveEnd} (${reason})\n`);
       }
     }
   }

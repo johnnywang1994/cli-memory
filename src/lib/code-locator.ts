@@ -135,8 +135,15 @@ export async function locateCode(
     throw new Error('path must be inside the current checkout');
   }
   const score = (text: string) => {
-    const normalized = words(text).join(' ');
-    return terms.filter(term => normalized.includes(term)).length;
+    const tokens = words(text);
+    const normalized = tokens.join(' ');
+    return terms.filter(term => {
+      if (normalized.includes(term)) return true;
+      if (term.length < 6) return false;
+      // Match simple morphological variants (validate/validation, generate/generation).
+      const stem = term.slice(0, 6);
+      return tokens.some(token => token.startsWith(stem) || (token.length >= 6 && term.startsWith(token.slice(0, 6))));
+    }).length;
   };
   const inScope = (file: string) => !scope || file === scope || file.startsWith(`${scope}/`);
   const acceptSymbol = (file: string) => file === scope || (inScope(file)
@@ -223,9 +230,20 @@ export async function locateCode(
   for (const candidate of symbolsWithLocations) {
     if (candidate) getCandidate(candidate.range).cxScore = candidate.score;
   }
+  const bareMatchesByFile = new Map<string, TextMatch>();
   for (const match of matches) {
     const range = enclosingSymbol(ranges.get(match.file) ?? [], match.line);
-    getCandidate(range ?? { file: match.file, line: match.line, symbol: null }).matches.push(match);
+    if (range) {
+      getCandidate(range).matches.push(match);
+      continue;
+    }
+    // Imports and similar bare matches are noise unless they are the best hit for the file.
+    if (/^\s*(?:import|export)\b/.test(match.lineText) || /^\s*[\w$]+,?\s*$/.test(match.lineText)) continue;
+    const previous = bareMatchesByFile.get(match.file);
+    if (!previous || match.weight > previous.weight) bareMatchesByFile.set(match.file, match);
+  }
+  for (const match of bareMatchesByFile.values()) {
+    getCandidate({ file: match.file, line: match.line, symbol: null }).matches.push(match);
   }
   const candidates = [...merged.values()].map(({ file, line, endLine, symbol, signature, cxScore, matches }) => {
     matches.sort((left, right) => right.weight - left.weight);
@@ -250,6 +268,134 @@ export async function locateCode(
     ...(textSearchTruncated ? { textSearchTruncated: true } : {}),
     results: indices.slice(0, limit).map(index => candidates[index].location),
   };
+}
+
+type OutlineSymbol = {
+  file: string;
+  name: string;
+  kind: string;
+  line: number;
+  endLine?: number;
+  signature?: string;
+};
+
+export type CodeOutline = {
+  results: OutlineSymbol[];
+  total: number;
+  depthLimitReached?: boolean;
+  depth?: number;
+};
+
+export async function outlineCode(
+  directory: string,
+  { includeDeclarations = false, includeTests = false, limit = 200, depth = 4 }: {
+    includeDeclarations?: boolean; includeTests?: boolean; limit?: number; depth?: number;
+  } = {},
+): Promise<CodeOutline> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+    throw new Error('limit must be an integer from 1 to 500');
+  }
+  if (!Number.isInteger(depth) || depth < 0 || depth > 10) {
+    throw new Error('depth must be an integer from 0 to 10');
+  }
+  const scope = path.relative(process.cwd(), path.resolve(directory)).split(path.sep).join('/');
+  if (scope === '..' || scope.startsWith('../') || path.isAbsolute(scope)) {
+    throw new Error('path must be inside the current checkout');
+  }
+  const inScope = (file: string) => !scope || file === scope || file.startsWith(`${scope}/`);
+  const accept = (file: string) => file === scope || (inScope(file)
+    && !SYMBOL_NOISE.test(file)
+    && !TEXT_NOISE.test(file)
+    && (includeDeclarations || !DECLARATION_FILE.test(file))
+    && (includeTests || !(TEST_NOISE.test(file) || CAMEL_TEST_FILE.test(file))));
+  const fileSizeCache = new Map<string, Promise<boolean>>();
+  const visited = new Set<string>();
+  const pending: { path: string; depth: number }[] = [{ path: scope || '.', depth: 0 }];
+  const symbols: (CodeSymbol & { file?: string })[] = [];
+  const MAX_OUTLINE_DIRECTORIES = 200;
+  let depthLimitReached = false;
+  while (pending.length > 0 && visited.size < MAX_OUTLINE_DIRECTORIES) {
+    const { path: current, depth: currentDepth } = pending.pop()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    const args = ['overview', '--full'];
+    if (!includeTests) args.push('--no-tests');
+    args.push('--', current);
+    const entries = await cx<CodeSymbol & { file?: string }>(args);
+    for (const entry of entries) {
+      const file = (entry.file ?? current).split(path.sep).join('/');
+      const isDirectory = file.endsWith('/') || (!entry.kind && /^\(\d+ files?, \d+ symbols?\)$/.test(entry.name ?? ''));
+      if (isDirectory) {
+        const directory = file.replace(/\/+$/, '');
+        if (!directory || !accept(`${directory}/`)) continue;
+        if (currentDepth >= depth) {
+          depthLimitReached = true;
+          continue;
+        }
+        pending.push({ path: directory, depth: currentDepth + 1 });
+      } else {
+        symbols.push(entry);
+      }
+    }
+  }
+  const withinSizeLimit = (file: string) => {
+    if (file === scope) return Promise.resolve(true);
+    let cached = fileSizeCache.get(file);
+    if (!cached) {
+      cached = fs.promises.stat(path.resolve(file)).then(
+        info => info.isFile() && info.size <= MAX_CODE_FILE_BYTES,
+        () => false,
+      );
+      fileSizeCache.set(file, cached);
+    }
+    return cached;
+  };
+  const results: OutlineSymbol[] = [];
+  for (const symbol of symbols) {
+    const file = (symbol.file ?? scope).split(path.sep).join('/');
+    if (!symbol.name || !symbol.kind || !accept(file)) continue;
+    const lines = /^(\d+)(?:-(\d+))?$/.exec(symbol.range ?? '');
+    if (!lines) continue;
+    const line = Number(lines[1]);
+    const endLine = Number(lines[2] ?? lines[1]);
+    if (!Number.isInteger(line) || line < 1 || endLine < line) continue;
+    if (!(await withinSizeLimit(file))) continue;
+    const signature = symbol.signature?.split(/\r?\n/)[0]?.trim();
+    results.push({
+      file, name: symbol.name, kind: symbol.kind, line,
+      ...(endLine > line ? { endLine } : {}),
+      ...(signature ? { signature } : {}),
+    });
+  }
+  results.sort((left, right) => left.file.localeCompare(right.file) || left.line - right.line);
+  return {
+    results: results.slice(0, limit),
+    total: results.length,
+    ...(depthLimitReached ? { depthLimitReached: true, depth } : {}),
+  };
+}
+
+export function formatCodeOutline({ results, total, depthLimitReached, depth }: CodeOutline) {
+  if (results.length === 0 && !depthLimitReached) return 'No symbols found.';
+  const lines: string[] = [];
+  let currentFile = '';
+  for (const symbol of results) {
+    if (symbol.file !== currentFile) {
+      currentFile = symbol.file;
+      lines.push(symbol.file);
+    }
+    const range = symbol.endLine !== undefined ? `${symbol.line}-${symbol.endLine}` : `${symbol.line}`;
+    const signature = symbol.signature ? `  ${symbol.signature.slice(0, 100)}` : '';
+    lines.push(`  ${range} ${symbol.kind} ${symbol.name}${signature}`);
+  }
+  if (results.length === 0) lines.push('No symbols found.');
+  if (depthLimitReached) {
+    lines.push(`Warning: outline stopped at depth ${depth}; narrow the path or raise --depth.`);
+  }
+  if (total > results.length) {
+    lines.push(`Showing ${results.length} of ${total} symbols; narrow the path or raise --limit.`);
+  }
+  return lines.join('\n');
 }
 
 export function formatCodeLocations({ rerankApplied, textSearchTruncated, results }: LocatedCode) {

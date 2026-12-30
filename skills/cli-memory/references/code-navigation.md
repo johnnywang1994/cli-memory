@@ -5,13 +5,16 @@
 From the target checkout root (or a subdirectory with an explicit `--path`):
 
 ```sh
-cli-memory code locate "在哪裡合併預設和自訂設定？" --keywords "merge default user settings" --path src --limit 3
+cli-memory code locate "在哪裡合併預設和自訂設定？" --keywords "merge default user settings" --path src
 ```
 
+- Start with `code outline <dir>` when you already know the area; otherwise run
+  at most one or two targeted `code locate` queries. Avoid repeated queries for
+  each symbol name.
 - Keep the question in its original language. Pass 2–4 distinctive identifiers
   through `--keywords`, and use `--path` to scope a known file or directory.
   Avoid stacking generic words such as `database store export import`; they
-  create many weak text matches. `--limit` defaults to 3 and accepts up to 12.
+  create many weak text matches. `--limit` defaults to 6 and accepts up to 12.
 - The locator combines `cx` symbols and `rg` text hits and reranks them locally.
   It prints grouped text with global ranks and match anchors. Copy or narrow
   the `path:start-end` headers and verify the relevant source. If it prints
@@ -42,6 +45,23 @@ cli-memory code locate "在哪裡合併預設和自訂設定？" --keywords "mer
   use `cx references --name <symbol> --context` once, pick the relevant call
   sites, and verify them in source. Do not follow every reference.
 
+## Outline a file or directory
+
+When you know the area but not the symbol names, list its symbols and ranges in
+one call instead of running several `code locate` queries:
+
+```sh
+cli-memory code outline src/containers/Diagnosis
+```
+
+`code outline` uses `cx overview --full`, expands subdirectories recursively up
+to `--depth` (default 4, range 0–10), and prints each `file` followed by
+`range kind name` and the first signature line. Tests, docs/Markdown,
+generated/build noise, declarations, and oversized files are excluded by
+default; use `--include-tests` or `--include-declarations` to include them, and
+`--limit` (default 200) to cap output. If output reports that outline stopped
+at the depth limit, narrow the path or raise `--depth`.
+
 ## Read known source ranges
 
 From the target checkout, skip `code locate` if you already have the paths and
@@ -50,16 +70,22 @@ lines. Paste the relevant locator headers or narrow them:
 ```sh
 cli-memory code read 'src/settings.ts:10-30,42
 src/cache.ts:70-95'
+# or pass several expressions as separate arguments:
+cli-memory code read src/settings.ts:10-30,42 src/cache.ts:70-95
 ```
 
-- Each line names one file; commas separate inclusive ranges in that file, and
-  a single number selects one line. A batch accepts up to eight ranges total.
-  The default shared output budget is 24 KiB; `--max-bytes` allows up to 48 KiB.
-- `code read` returns numbered source. Check omission notices and read any
-  missing evidence with a smaller batch before citing it.
-- Before a batch of reads, check `command -v bun` once. If Bun is missing, check
-  `$HOME/.bun/bin/bun` and prepend `$HOME/.bun/bin` to PATH for the command
-  instead of reinstalling; non-interactive shells do not load `~/.zshrc`.
+- Each line or argument names one file; commas separate inclusive ranges in
+  that file, a single number selects one line, and a bare path reads the whole
+  file. A batch accepts up to eight ranges total. **Batch all related files or
+  ranges into one `code read` call** instead of issuing one call per range.
+- The default shared output budget is 24 KiB; `--max-bytes` allows up to 48 KiB.
+  Keep the default budget unless a larger batch is genuinely needed; do not
+  read whole large files just because they are few. `code read` returns
+  numbered source. Check omission notices and read any missing evidence with a
+  smaller batch before citing it.
+- Run `code read` directly; do not check `command -v bun` or prepend PATH
+  preemptively. Only if the command reports Bun missing, check
+  `$HOME/.bun/bin/bun` and prepend `$HOME/.bun/bin` to PATH for that command.
   If Bun is genuinely unavailable, stop and report the blocker rather than
   retrying the same read unchanged.
 - The reader requires Bun on supported macOS or Linux. It does not require an

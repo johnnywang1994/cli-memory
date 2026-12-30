@@ -60,7 +60,7 @@ import {
   searchDocs,
 } from './lib/docs';
 import { invokeTool as invokeSharedTool } from './lib/tool-registry';
-import { formatCodeLocations, locateCode } from './lib/code-locator';
+import { formatCodeLocations, formatCodeOutline, locateCode, outlineCode } from './lib/code-locator';
 
 type MemoryCommandOptions = {
   topic?: string;
@@ -388,12 +388,21 @@ program
 let codeCommandUsesTextErrors = false;
 const code = program
   .command('code')
-  .description('locate or read code in the current checkout')
+  .description('locate, outline, or read code in the current checkout')
   .exitOverride(error => {
     codeCommandUsesTextErrors = true;
     throw error;
   })
-  .hook('preAction', () => { codeCommandUsesTextErrors = true; });
+  .hook('preAction', () => { codeCommandUsesTextErrors = true; })
+  .addHelpText('after', `
+Workflow:
+  1. Know the directory? Run \`cli-memory code outline <path>\` to list symbols and line ranges.
+  2. Otherwise run one or two targeted \`cli-memory code locate <query> --keywords "..."\`.
+  3. Batch related ranges into one \`cli-memory code read\` call, e.g.
+     cli-memory code read 'src/a.ts:10-40
+src/b.ts:1-30'
+  Prefer narrow symbol ranges and the default 24 KiB budget; avoid reading whole
+  files unless they are small.`);
 
 code
   .command('locate <query>')
@@ -406,7 +415,10 @@ code
   .option('--include-declarations', 'include .d.ts declaration files in results')
   .option('--include-tests', 'include test files and test directories in results')
   .option('--format <format>', 'grouped text only', 'text')
-  .option('-l, --limit <number>', 'maximum locations to return (1–12)', '3')
+  .option('-l, --limit <number>', 'maximum locations to return (1–12)', '6')
+  .addHelpText('after', `
+Workflow tip: use \`code outline <path>\` when you already know the area; one
+targeted locate is usually enough, then batch narrow \`code read\` ranges.`)
   .action(async (query: string, options: {
     keywords?: string; literal: string[]; path: string; rg: boolean;
     includeDeclarations?: boolean; includeTests?: boolean; format: string; limit: string;
@@ -432,11 +444,53 @@ code
   });
 
 code
-  .command('read <expression>')
-  .description('read known source ranges as numbered text (requires Bun on supported macOS or Linux)')
+  .command('outline <path>')
+  .description('list symbols and line ranges in a file or directory (recursively) with cx')
   .allowExcessArguments(false)
+  .option('--include-declarations', 'include .d.ts declaration files in results')
+  .option('--include-tests', 'include test files and test directories in results')
+  .option('-l, --limit <number>', 'maximum symbols to return (1–500)', '200')
+  .option('-d, --depth <number>', 'maximum directory depth to recurse (0–10)', '4')
+  .addHelpText('after', `
+Workflow tip: start here when you know the area, then batch narrow \`code read\`
+ranges for the symbols you need instead of reading whole files.`)
+  .action(async (directory: string, options: {
+    includeDeclarations?: boolean; includeTests?: boolean; limit: string; depth: string;
+  }) => {
+    if (!/^[0-9]+$/.test(options.limit)) throw new Error('limit must be an integer from 1 to 500');
+    if (!/^[0-9]+$/.test(options.depth)) throw new Error('depth must be an integer from 0 to 10');
+    const result = await outlineCode(directory, {
+      includeDeclarations: options.includeDeclarations,
+      includeTests: options.includeTests,
+      limit: Number(options.limit),
+      depth: Number(options.depth),
+    });
+    process.stdout.write(`${formatCodeOutline(result)}\n`);
+  });
+
+code
+  .command('read <expressions...>')
+  .description('read known source ranges as numbered text (requires Bun on supported macOS or Linux)')
+  .addHelpText('after', [
+    '',
+    'Expression format (one per line, up to 8 ranges total):',
+    '  path:start-end       e.g. src/settings.ts:10-30',
+    '  path:line            e.g. src/settings.ts:42',
+    '  path:start-end,line  multiple ranges in one file',
+    '  path                 whole file',
+    '',
+    'Examples:',
+    "  cli-memory code read 'src/settings.ts:10-30,42",
+    "src/cache.ts:70-95'",
+    '  cli-memory code read src/a.ts:1-40 src/b.ts:1-80',
+    '  cli-memory code read src/small.ts',
+    '',
+    'Workflow tip: batch up to 8 ranges across files in one call. Keep the default',
+    '24 KiB budget and read narrow symbol ranges instead of whole files.',
+  ].join('\n'))
   .option('--max-bytes <number>', 'shared output budget in bytes (default 24576; maximum 49152)')
-  .action(async (expression: string, options: { maxBytes?: string }) => {
+  .action(async (expressions: string[], options: { maxBytes?: string }) => {
+    const expression = expressions.join('\n');
     // Bun consumes the delimiter immediately after the script.
     const args = [path.resolve(__dirname, '../runtime/read-ranges/cli.mjs'), '--'];
     if (options.maxBytes !== undefined) args.push('--max-bytes', options.maxBytes);

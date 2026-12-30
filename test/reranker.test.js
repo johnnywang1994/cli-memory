@@ -301,6 +301,137 @@ test('code locate merges repeatable literal hits and prints copyable text ranges
   assert.match(ambiguous.stderr, /Use --literal=VALUE/);
 });
 
+test('code locate matches morphological variants and drops import-style bare noise', {
+  skip: process.platform === 'win32' && 'fixture uses POSIX executable scripts',
+}, t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-locate-noise-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(directory, 'src'));
+  fs.writeFileSync(path.join(directory, 'src', 'app.ts'), 'validateCase\n');
+  fs.writeFileSync(path.join(directory, 'cx'), `#!${process.execPath}
+    if (process.argv.includes('symbols')) {
+      console.log(JSON.stringify([
+        {file:'src/app.ts', name:'validateCase', signature:'function validateCase()'},
+        {file:'src/app.ts', name:'genericHandler', signature:'function genericHandler()'}
+      ]));
+    } else if (process.argv.includes('overview')) {
+      console.log(JSON.stringify([
+        {name:'validateCase', kind:'fn', range:'10-20', signature:'function validateCase()'},
+        {name:'genericHandler', kind:'fn', range:'30-40', signature:'function genericHandler()'}
+      ]));
+    }
+  `, { mode: 0o755 });
+  fs.writeFileSync(path.join(directory, 'rg'), `#!${process.execPath}
+    const rows = [
+      [1, "import validation from './x'"],
+      [2, 'validation,'],
+      [15, 'const ok = validation();'],
+      [25, 'const evidence = validation;']
+    ];
+    for (const [line_number, text] of rows) {
+      console.log(JSON.stringify({type:'match',data:{
+        path:{text:'src/app.ts'}, line_number, lines:{text},
+        submatches:[{match:{text:'validation'}}]
+      }}));
+    }
+  `, { mode: 0o755 });
+  const offline = path.join(directory, 'offline.cjs');
+  fs.writeFileSync(offline, 'global.fetch = async () => { throw new Error("offline"); };');
+  const child = spawnSync(process.execPath, [
+    '--require', offline,
+    path.join(__dirname, '..', 'bin', 'cli-memory.js'), 'code', 'locate', 'validation',
+    '--keywords', 'validation',
+  ], {
+    cwd: directory,
+    env: { ...process.env, PATH: `${directory}${path.delimiter}${process.env.PATH}`, EMBEDDING_CACHE_DIR: directory },
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+  assert.match(child.stdout, /validateCase \[cx\+rg\]/);
+  assert.match(child.stdout, /^src\/app\.ts:10-20,25$/m);
+  assert.match(child.stdout, /2\. 25 \[text match\]/);
+  assert.doesNotMatch(child.stdout, /genericHandler|Omitted|1 \[text match\]|2 \[text match\]/);
+});
+
+test('code outline recurses through directory summaries and filters tests, docs, and declarations', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-memory-code-outline-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(directory, 'src', 'nested'), { recursive: true });
+  fs.mkdirSync(path.join(directory, 'tests'));
+  fs.writeFileSync(path.join(directory, 'README.md'), '# Readme\n');
+  fs.writeFileSync(path.join(directory, 'src', 'app.ts'), 'export function mergeSettings() {}\n');
+  fs.writeFileSync(path.join(directory, 'src', 'nested', 'deep.ts'), 'export function deepFn() {}\n');
+  fs.writeFileSync(path.join(directory, 'src', 'types.d.ts'), 'declare type Declared = string;\n');
+  fs.writeFileSync(path.join(directory, 'tests', 'app.test.ts'), 'test("merge", () => {});\n');
+  fs.writeFileSync(path.join(directory, 'cx'), `#!/usr/bin/env node
+    const args = process.argv.slice(2);
+    if (!args.includes('--full')) process.exit(2);
+    const target = args[args.length - 1];
+    const entries = {
+      '.': [
+        {file:'docs/', name:'(1 files, 1 symbols)', kind:'', range:'', signature:''},
+        {file:'src/', name:'(1 files, 2 symbols)', kind:'', range:'', signature:''},
+        {file:'tests/', name:'(1 files, 1 symbols)', kind:'', range:'', signature:''},
+        {file:'README.md', name:'heading', kind:'heading', range:'1', signature:'# Readme'}
+      ],
+      src: [
+        {file:'src/nested/', name:'(1 files, 1 symbols)', kind:'', range:'', signature:''},
+        {file:'src/app.ts', name:'mergeSettings', kind:'fn', range:'10-20', signature:'function mergeSettings(\\n  value: string)'},
+        {file:'src/app.ts', name:'Settings', kind:'type', range:'5', signature:'type Settings ='},
+        {file:'src/types.d.ts', name:'Declared', kind:'type', range:'1', signature:'type Declared ='},
+        {file:'src/README.md', name:'heading', kind:'heading', range:'1', signature:'# src'}
+      ],
+      'src/nested': [
+        {file:'src/nested/deep.ts', name:'deepFn', kind:'fn', range:'1-3', signature:'function deepFn()'}
+      ],
+      tests: [
+        {file:'tests/app.test.ts', name:'testMerge', kind:'fn', range:'1-5', signature:'function testMerge()'}
+      ]
+    };
+    console.log(JSON.stringify(entries[target] ?? []));
+  `, { mode: 0o755 });
+  const cli = path.join(__dirname, '..', 'bin', 'cli-memory.js');
+  const options = {
+    cwd: directory,
+    env: { ...process.env, PATH: `${directory}${path.delimiter}${process.env.PATH}` },
+    encoding: 'utf8',
+    timeout: 10_000,
+  };
+  const child = spawnSync(process.execPath, [cli, 'code', 'outline', 'src', '--limit', '10'], options);
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+  assert.match(child.stdout, /^src\/app\.ts$/m);
+  assert.match(child.stdout, /^src\/nested\/deep\.ts$/m);
+  assert.match(child.stdout, /^  10-20 fn mergeSettings  function mergeSettings\($/m);
+  assert.match(child.stdout, /^  5 type Settings  type Settings =$/m);
+  assert.doesNotMatch(child.stdout, /testMerge|Declared|heading/);
+  const all = spawnSync(process.execPath, [
+    cli, 'code', 'outline', '.', '--include-tests', '--include-declarations',
+  ], options);
+  assert.equal(all.status, 0, all.error?.message ?? all.stderr);
+  assert.match(all.stdout, /testMerge/);
+  assert.match(all.stdout, /Declared/);
+  assert.match(all.stdout, /deepFn/);
+  assert.doesNotMatch(all.stdout, /heading|Readme/);
+  const limited = spawnSync(process.execPath, [cli, 'code', 'outline', 'src', '--limit', '1'], options);
+  assert.equal(limited.status, 0, limited.error?.message ?? limited.stderr);
+  assert.match(limited.stdout, /Showing 1 of 3 symbols/);
+  const shallow = spawnSync(process.execPath, [cli, 'code', 'outline', 'src', '--depth', '0'], options);
+  assert.equal(shallow.status, 0, shallow.error?.message ?? shallow.stderr);
+  assert.match(shallow.stdout, /mergeSettings/);
+  assert.doesNotMatch(shallow.stdout, /deepFn/);
+  assert.match(shallow.stdout, /outline stopped at depth 0/);
+  const badLimit = spawnSync(process.execPath, [cli, 'code', 'outline', 'src', '--limit', '0'], options);
+  assert.equal(badLimit.status, 1);
+  assert.match(badLimit.stderr, /limit must be an integer from 1 to 500/);
+  const badDepth = spawnSync(process.execPath, [cli, 'code', 'outline', 'src', '--depth', '11'], options);
+  assert.equal(badDepth.status, 1);
+  assert.match(badDepth.stderr, /depth must be an integer from 0 to 10/);
+  const outside = spawnSync(process.execPath, [cli, 'code', 'outline', '..'], options);
+  assert.equal(outside.status, 1);
+  assert.match(outside.stderr, /path must be inside the current checkout/);
+});
+
 test('code read uses the bundled reader without a plugin or locator', t => {
   if (!['darwin', 'linux'].includes(process.platform)
     || spawnSync('bun', ['--version'], { encoding: 'utf8', timeout: 5_000 }).status !== 0) {
@@ -328,12 +459,23 @@ test('code read uses the bundled reader without a plugin or locator', t => {
   ], { cwd: directory, encoding: 'utf8', timeout: 10_000 });
   assert.equal(leadingDash.status, 0, leadingDash.error?.message ?? leadingDash.stderr);
   assert.equal(leadingDash.stdout, '-src/sample.ts:1-1\n1: dash-prefixed path');
+  const separateArgs = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'bin', 'cli-memory.js'), 'code', 'read', 'a.ts:1', 'b.ts',
+  ], { cwd: directory, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(separateArgs.status, 0, separateArgs.error?.message ?? separateArgs.stderr);
+  assert.equal(separateArgs.stdout, 'a.ts:1-1\n1: first\nb.ts:1-1\n1: fourth');
+  const help = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'bin', 'cli-memory.js'), 'code', 'read', '--help',
+  ], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(help.status, 0, help.error?.message ?? help.stderr);
+  assert.match(help.stdout, /Expression format/);
+  assert.match(help.stdout, /whole file/);
 });
 
 test('code group reports plain-text errors without changing general CLI errors', () => {
   const cli = path.join(__dirname, '..', 'bin', 'cli-memory.js');
   const options = { encoding: 'utf8', timeout: 10_000 };
-  for (const args of [['code'], ['code', 'unknown'], ['--', 'code', 'read', 'file.ts:1', 'extra']]) {
+  for (const args of [['code'], ['code', 'unknown'], ['--', 'code', 'read', 'file.ts:0']]) {
     const child = spawnSync(process.execPath, [cli, ...args], options);
     assert.equal(child.status, 1);
     assert.doesNotMatch(child.stderr, /"ok": false/);

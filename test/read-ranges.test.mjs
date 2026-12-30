@@ -49,6 +49,24 @@ testReader('reads disjoint ranges across files, merging overlaps and preserving 
   assert.deepEqual(checks, [['a.ts', 'b.ts']]);
 });
 
+testReader('reads whole files from bare paths and merges them with ranged requests', async t => {
+  const { root, read } = await setup(t);
+  await writeFile(path.join(root, 'a.ts'), 'one\ntwo\n');
+  await writeFile(path.join(root, 'b.ts'), 'three\nfour\n');
+  assert.equal(await read('a.ts'), 'a.ts:1-2\n1: one\n2: two');
+  assert.equal(await read('a.ts\nb.ts:2'), 'a.ts:1-2\n1: one\n2: two\nb.ts:2-2\n2: four');
+  assert.equal(await read('missing.ts'), 'Omitted missing.ts (file unavailable)');
+});
+
+testReader('reports empty and non-text whole-file reads without sentinel ranges', async t => {
+  const { root, read } = await setup(t);
+  await writeFile(path.join(root, 'empty.ts'), '');
+  await writeFile(path.join(root, 'bin.dat'), Buffer.from([0, 1, 2]));
+  assert.equal(await read('empty.ts'), 'Omitted empty.ts (empty file)');
+  assert.equal(await read('bin.dat'), 'Omitted bin.dat (file unavailable)');
+  assert.equal(await read('empty.ts:1-2'), 'Omitted empty.ts:1-2 (past end of file)');
+});
+
 testReader('reports unavailable lines and shares the byte budget without clipping source lines', async t => {
   const { root, read } = await setup(t);
   await writeFile(path.join(root, 'long.ts'), `${'字'.repeat(2000)}\n${'x'.repeat(6500)}\n`);
